@@ -8,10 +8,13 @@ import presentShader from "./present.wgsl?raw";
 import prolongateShader from "./prolongate.wgsl?raw";
 import residualShader from "./residual.wgsl?raw";
 import restrictShader from "./restrict.wgsl?raw";
+import turbulenceShader from "./turbulence.wgsl?raw";
 
 const RESOLUTIONS = [64, 128, 256, 384, 512];
 const SMOOTH_STEPS = 4;
 const COARSE_STEPS = 20;
+// Matches DT in advect.wgsl. Forces and the noise clock advance by one fluid step per frame.
+const DT = 0.5;
 
 const canvas = document.querySelector("canvas");
 const stats = document.querySelector("#stats");
@@ -19,11 +22,15 @@ const sliceInput = document.querySelector<HTMLInputElement>("#slice");
 const sliceLabel = document.querySelector("#slice-label");
 const radiusInput = document.querySelector<HTMLInputElement>("#radius");
 const radiusLabel = document.querySelector("#radius-label");
+const confineInput = document.querySelector<HTMLInputElement>("#confine");
+const confineLabel = document.querySelector("#confine-label");
+const curlInput = document.querySelector<HTMLInputElement>("#curl");
+const curlLabel = document.querySelector("#curl-label");
 const modeLabel = document.querySelector("#mode");
 const resolution = document.querySelector("#resolution");
 const resolutionError = document.querySelector("#resolution-error");
-if (!canvas || !stats || !sliceInput || !sliceLabel || !radiusInput || !radiusLabel || !modeLabel || !resolution || !resolutionError) {
-  throw new Error("Missing canvas, #stats, #slice, #radius, #mode, or #resolution.");
+if (!canvas || !stats || !sliceInput || !sliceLabel || !radiusInput || !radiusLabel || !confineInput || !confineLabel || !curlInput || !curlLabel || !modeLabel || !resolution || !resolutionError) {
+  throw new Error("Missing canvas, #stats, #slice, #radius, #confine, #curl, #mode, or #resolution.");
 }
 
 const MODE_NAMES = ["density", "velocity", "pressure"];
@@ -126,6 +133,8 @@ try {
   const restrict = await shader(restrictShader, "coarsen");
   const prolongate = await shader(prolongateShader, "prolongate");
   const subtract = await shader(gradientShader, "subtract");
+  const vorticity = await shader(turbulenceShader, "vorticity");
+  const confine = await shader(turbulenceShader, "confine");
   const present = await shader(presentShader, "present");
 
   const destroyFields = (current: Fields) => {
@@ -226,6 +235,20 @@ try {
     device.queue.submit([encoder.finish()]);
     return created;
   };
+
+  const turbulenceBuffer = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  const turbulenceValue = new Float32Array(4);
+  let simTime = 0;
+  const showTune = (input: HTMLInputElement, label: Element) => {
+    label.textContent = Number(input.value).toFixed(2);
+  };
+  showTune(confineInput, confineLabel);
+  showTune(curlInput, curlLabel);
+  confineInput.addEventListener("input", () => showTune(confineInput, confineLabel));
+  curlInput.addEventListener("input", () => showTune(curlInput, curlLabel));
 
   const emitterBuffer = device.createBuffer({
     size: 16,
@@ -333,6 +356,15 @@ try {
     advectPass.dispatchWorkgroups(groups, groups, groups);
     advectPass.end();
 
+    const confinement = Number(confineInput.value);
+    const curl = Number(curlInput.value);
+    turbulenceValue[0] = confinement;
+    turbulenceValue[1] = curl;
+    turbulenceValue[2] = simTime;
+    turbulenceValue[3] = DT;
+    simTime += DT;
+    device.queue.writeBuffer(turbulenceBuffer, 0, turbulenceValue);
+
     // Predictor bindings are 0-3; the corrector continues at 4.
     const maccormackPass = encoder.beginComputePass();
     maccormackPass.setPipeline(maccormack);
@@ -346,6 +378,25 @@ try {
     ], 4));
     maccormackPass.dispatchWorkgroups(groups, groups, groups);
     maccormackPass.end();
+
+    // Sharpen the ring and wrinkle it at the voxel scale before the emitter
+    // overwrites the source and the projection removes the extra divergence.
+    if (confinement > 0 || curl > 0) {
+      swap(velocity);
+      if (confinement > 0) {
+        dispatch(encoder, vorticity, [
+          velocity.read.createView(),
+          velocityHat.createView(),
+        ], grid);
+      }
+      dispatch(encoder, confine, [
+        velocity.read.createView(),
+        velocityHat.createView(),
+        density.write.createView(),
+        velocity.write.createView(),
+        { buffer: turbulenceBuffer },
+      ], grid);
+    }
 
     const emitPass = encoder.beginComputePass();
     emitPass.setPipeline(emit);
