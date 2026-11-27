@@ -23,7 +23,8 @@ fn sample_tex(tex: texture_3d<f32>, pos: vec3<f32>) -> f32 {
   return mix(y0, y1, f.z);
 }
 
-// Pass C. Add the coarse correction onto the fine pressure. Coarse cell centers sit on even fine cells.
+// Pass C. Add the coarse correction onto the fine pressure.
+// Restriction averaged the 2x2x2 block centered at 2*id+0.5, so sample that center.
 @compute @workgroup_size(4, 4, 4)
 fn prolongate(@builtin(global_invocation_id) id: vec3<u32>) {
   let size = textureDimensions(fine_in);
@@ -32,6 +33,7 @@ fn prolongate(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 
   let coord = vec3<i32>(id);
-  let corrected = textureLoad(fine_in, coord, 0).x + sample_tex(coarse_in, vec3<f32>(id) * 0.5);
+  let coarse_pos = (vec3<f32>(id) + 0.5) * 0.5 - 0.5;
+  let corrected = textureLoad(fine_in, coord, 0).x + sample_tex(coarse_in, coarse_pos);
   textureStore(fine_out, coord, vec4(corrected));
 }

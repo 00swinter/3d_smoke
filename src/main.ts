@@ -17,11 +17,13 @@ const canvas = document.querySelector("canvas");
 const stats = document.querySelector("#stats");
 const sliceInput = document.querySelector<HTMLInputElement>("#slice");
 const sliceLabel = document.querySelector("#slice-label");
+const radiusInput = document.querySelector<HTMLInputElement>("#radius");
+const radiusLabel = document.querySelector("#radius-label");
 const modeLabel = document.querySelector("#mode");
 const resolution = document.querySelector("#resolution");
 const resolutionError = document.querySelector("#resolution-error");
-if (!canvas || !stats || !sliceInput || !sliceLabel || !modeLabel || !resolution || !resolutionError) {
-  throw new Error("Missing canvas, #stats, #slice, #mode, or #resolution.");
+if (!canvas || !stats || !sliceInput || !sliceLabel || !radiusInput || !radiusLabel || !modeLabel || !resolution || !resolutionError) {
+  throw new Error("Missing canvas, #stats, #slice, #radius, #mode, or #resolution.");
 }
 
 const MODE_NAMES = ["density", "velocity", "pressure"];
@@ -101,7 +103,7 @@ try {
     pass.dispatchWorkgroups(n, n, n);
     pass.end();
   };
-  // Even iteration counts leave the latest pressure in `read`, which prolongation samples.
+  // Swap after every write, so `read` is the buffer just written for any iteration count.
   const smooth = (encoder: GPUCommandEncoder, level: Level, iterations: number) => {
     for (let iteration = 0; iteration < iterations; iteration++) {
       dispatch(encoder, jacobi, [
@@ -230,6 +232,10 @@ try {
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
   const emitterValue = new Float32Array(4);
+  let radiusFraction = 1 / 8;
+  const writeEmitter = () => {
+    device.queue.writeBuffer(emitterBuffer, 0, emitterValue);
+  };
   const showResolution = (grid: number) => {
     for (const button of resolution.querySelectorAll("button")) {
       button.classList.toggle("active", Number(button.dataset.grid) === grid);
@@ -239,17 +245,44 @@ try {
     sliceInput.max = String(grid - 1);
     sliceInput.value = String(grid >> 1);
     sliceLabel.textContent = sliceInput.value;
+    const radiusMax = Math.max(1, grid >> 1);
+    const radius = Math.min(radiusMax, Math.max(1, Math.round(radiusFraction * grid)));
+    radiusInput.max = String(radiusMax);
+    radiusInput.value = String(radius);
+    radiusLabel.textContent = radiusInput.value;
     emitterValue[0] = grid / 2;
     emitterValue[1] = (grid * 10) / 64;
-    emitterValue[2] = grid / 2;
-    emitterValue[3] = grid / 8;
-    device.queue.writeBuffer(emitterBuffer, 0, emitterValue);
+    emitterValue[2] = Number(sliceInput.value);
+    emitterValue[3] = radius;
+    writeEmitter();
     showResolution(grid);
     resolutionError.textContent = "";
   };
 
   let fields = makeFields(RESOLUTIONS[0]);
   configureGrid(fields.grid);
+  sliceInput.addEventListener("input", () => {
+    emitterValue[2] = Number(sliceInput.value);
+    writeEmitter();
+  });
+  radiusInput.addEventListener("input", () => {
+    const radius = Number(radiusInput.value);
+    radiusFraction = radius / fields.grid;
+    radiusLabel.textContent = radiusInput.value;
+    emitterValue[3] = radius;
+    writeEmitter();
+  });
+  canvas.addEventListener("pointermove", (event) => {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const grid = fields.grid;
+    const u = (event.clientX - rect.left) / rect.width;
+    const v = (event.clientY - rect.top) / rect.height;
+    emitterValue[0] = Math.min(grid - 1, Math.max(0, u * grid));
+    emitterValue[1] = Math.min(grid - 1, Math.max(0, (1 - v) * grid));
+    emitterValue[2] = Number(sliceInput.value);
+    writeEmitter();
+  });
   resolution.addEventListener("click", (event) => {
     if (!(event.target instanceof Element)) return;
     const button = event.target.closest("button");

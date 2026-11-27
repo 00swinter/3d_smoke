@@ -9,7 +9,8 @@ fn pressure_at(coord: vec3<i32>, size: vec3<i32>, fallback: f32) -> f32 {
   return textureLoad(pressure_in, coord, 0).x;
 }
 
-// Pass C. One Jacobi step for laplacian(p) = divergence. Walls copy the center pressure.
+// Pass C. Weighted Jacobi for laplacian(p) = divergence. Walls copy the center pressure.
+// omega = 0.8 damps the checkerboard mode that unweighted Jacobi flips every step.
 @compute @workgroup_size(4, 4, 4)
 fn jacobi(@builtin(global_invocation_id) id: vec3<u32>) {
   let size = vec3<i32>(textureDimensions(pressure_in));
@@ -26,5 +27,6 @@ fn jacobi(@builtin(global_invocation_id) id: vec3<u32>) {
     + pressure_at(c - vec3(0, 0, 1), size, center)
     + pressure_at(c + vec3(0, 0, 1), size, center);
   let div = textureLoad(divergence_in, c, 0).x;
-  textureStore(pressure_out, c, vec4((sum - div) / 6.0));
+  let p_jacobi = (sum - div) / 6.0;
+  textureStore(pressure_out, c, vec4(mix(center, p_jacobi, 0.8)));
 }

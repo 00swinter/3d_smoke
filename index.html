@@ -7,18 +7,20 @@
     <style>
       html, body { margin: 0; height: 100%; background: #000; color: #fff; }
       canvas { display: block; width: 100%; height: 100%; }
-      #stats, #mode, #slice-control {
+      #stats, #mode, #slice-control, #radius-control {
         position: fixed; left: 8px; padding: 4px 6px;
         font: 12px/1.3 ui-monospace, monospace;
         background: rgb(0 0 0 / 45%);
       }
       #stats { top: 8px; white-space: pre; pointer-events: none; }
       #mode { top: 48px; pointer-events: none; }
-      #slice-control { top: 72px; display: flex; gap: 8px; align-items: center; }
-      #slice { width: 140px; accent-color: #fff; }
-      #slice-label { width: 3ch; text-align: right; font-variant-numeric: tabular-nums; }
+      #slice-control, #radius-control { display: flex; gap: 8px; align-items: center; }
+      #slice-control { top: 72px; }
+      #radius-control { top: 108px; }
+      #slice, #radius { width: 140px; accent-color: #fff; }
+      #slice-label, #radius-label { width: 3ch; text-align: right; font-variant-numeric: tabular-nums; }
       #resolution {
-        position: fixed; left: 8px; top: 108px; max-width: 280px;
+        position: fixed; left: 8px; top: 144px; max-width: 280px;
         display: flex; flex-wrap: wrap; gap: 4px; align-items: center;
         padding: 4px 6px; font: 12px/1.3 ui-monospace, monospace;
         background: rgb(0 0 0 / 45%);
@@ -40,6 +42,11 @@
       slice
       <input id="slice" type="range" />
       <span id="slice-label"></span>
+    </label>
+    <label id="radius-control">
+      radius
+      <input id="radius" type="range" min="1" step="1" />
+      <span id="radius-label"></span>
     </label>
     <div id="resolution">
       <span>grid</span>
