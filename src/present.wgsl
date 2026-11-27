@@ -1,6 +1,12 @@
 const STEP_SIZE = 1.0 / 128.0;
 const SIGMA = 16.0;
 const MAX_STEPS = 256;
+const SHADOW_STEPS = 8;
+const SHADOW_STEP = 1.0 / 16.0;
+const SHADOW_SIGMA = 32.0;
+const SMOKE_ALBEDO = vec3(0.86, 0.88, 0.9);
+const LIGHT_COLOR = vec3(1.0, 0.94, 0.86);
+const AMBIENT_COLOR = vec3(0.02, 0.025, 0.04);
 
 struct Camera {
   pos: vec3<f32>,
@@ -26,6 +32,26 @@ fn cube_span(origin: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
   return vec2(t_near, t_far);
 }
 
+// Interleaved gradient noise in [0, 1). Breaks up the march into per-pixel phases.
+fn interleaved_gradient(coord: vec2<f32>) -> f32 {
+  return fract(52.9829189 * fract(dot(coord, vec2(0.06711056, 0.00583715))));
+}
+
+fn light_transmittance(world: vec3<f32>) -> f32 {
+  let light_dir = normalize(vec3(0.5, 1.0, 0.3));
+  var tau_light = 0.0;
+  var pos = world;
+  for (var step = 0; step < SHADOW_STEPS; step++) {
+    pos += light_dir * SHADOW_STEP;
+    let uvw = pos + vec3(0.5);
+    if (any(uvw <= vec3(0.0)) || any(uvw >= vec3(1.0))) {
+      break;
+    }
+    tau_light += textureSampleLevel(density_in, linear_sampler, uvw, 0.0).r * SHADOW_STEP;
+  }
+  return exp(-tau_light * SHADOW_SIGMA);
+}
+
 @compute @workgroup_size(8, 8)
 fn present(@builtin(global_invocation_id) id: vec3<u32>) {
   let screen_size = textureDimensions(screen);
@@ -49,8 +75,9 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 
   // Grid index 0 is the bottom, so world Y maps straight into the texture.
-  var t = t_near;
+  var t = t_near + STEP_SIZE * interleaved_gradient(vec2<f32>(id.xy));
   var transmittance = 1.0;
+  var accum = vec3(0.0);
   for (var step = 0; step < MAX_STEPS; step++) {
     if (t >= t_far || transmittance < 0.01) {
       break;
@@ -58,10 +85,14 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
     let world = camera.pos + ray_dir * t;
     let uvw = world + vec3(0.5);
     let density = textureSampleLevel(density_in, linear_sampler, uvw, 0.0).r;
-    transmittance *= exp(-density * SIGMA * STEP_SIZE);
+    let step_transmittance = exp(-density * SIGMA * STEP_SIZE);
+    if (density > 0.001) {
+      let scattering = SMOKE_ALBEDO * (LIGHT_COLOR * light_transmittance(world) + AMBIENT_COLOR);
+      accum += transmittance * (1.0 - step_transmittance) * scattering;
+    }
+    transmittance *= step_transmittance;
     t += STEP_SIZE;
   }
 
-  let smoke = 1.0 - transmittance;
-  textureStore(screen, vec2<i32>(id.xy), vec4(vec3(smoke), 1.0));
+  textureStore(screen, vec2<i32>(id.xy), vec4(accum, 1.0));
 }
