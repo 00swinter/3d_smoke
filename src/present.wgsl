@@ -1,6 +1,7 @@
-const STEP_SIZE = 1.0 / 128.0;
+// One step per scalar voxel. SCALAR_RES in main.ts is 256, and the cube diagonal is ~443 steps.
+const STEP_SIZE = 1.0 / 256.0;
 const SIGMA = 16.0;
-const MAX_STEPS = 256;
+const MAX_STEPS = 448;
 const SHADOW_STEPS = 8;
 const SHADOW_STEP = 1.0 / 16.0;
 const SHADOW_SIGMA = 32.0;

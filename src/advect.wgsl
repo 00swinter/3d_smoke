@@ -21,53 +21,78 @@ fn sample_tex(tex: texture_3d<f32>, pos: vec3<f32>) -> vec4<f32> {
   return mix(y0, y1, f.z);
 }
 
-struct Bounds {
-  lo: f32,
-  hi: f32,
+struct Bounds4 {
+  lo: vec4<f32>,
+  hi: vec4<f32>,
 }
 
-// Range of the texels trilinear filtering actually blends at pos.
-fn sample_bounds(tex: texture_3d<f32>, pos: vec3<f32>) -> Bounds {
+// Range of the texels trilinear filtering actually blends at pos, per channel.
+fn sample_bounds4(tex: texture_3d<f32>, pos: vec3<f32>) -> Bounds4 {
   let max_i = vec3<i32>(textureDimensions(tex)) - 1;
   let p = clamp(pos, vec3<f32>(0.0), vec3<f32>(max_i));
   let i0 = vec3<i32>(floor(p));
   let i1 = select(i0, min(i0 + 1, max_i), fract(p) > vec3<f32>(0.0));
 
-  let c000 = textureLoad(tex, i0, 0).x;
-  let c100 = textureLoad(tex, vec3(i1.x, i0.y, i0.z), 0).x;
-  let c010 = textureLoad(tex, vec3(i0.x, i1.y, i0.z), 0).x;
-  let c110 = textureLoad(tex, vec3(i1.x, i1.y, i0.z), 0).x;
-  let c001 = textureLoad(tex, vec3(i0.x, i0.y, i1.z), 0).x;
-  let c101 = textureLoad(tex, vec3(i1.x, i0.y, i1.z), 0).x;
-  let c011 = textureLoad(tex, vec3(i0.x, i1.y, i1.z), 0).x;
-  let c111 = textureLoad(tex, i1, 0).x;
+  let c000 = textureLoad(tex, i0, 0);
+  let c100 = textureLoad(tex, vec3(i1.x, i0.y, i0.z), 0);
+  let c010 = textureLoad(tex, vec3(i0.x, i1.y, i0.z), 0);
+  let c110 = textureLoad(tex, vec3(i1.x, i1.y, i0.z), 0);
+  let c001 = textureLoad(tex, vec3(i0.x, i0.y, i1.z), 0);
+  let c101 = textureLoad(tex, vec3(i1.x, i0.y, i1.z), 0);
+  let c011 = textureLoad(tex, vec3(i0.x, i1.y, i1.z), 0);
+  let c111 = textureLoad(tex, i1, 0);
 
-  return Bounds(
+  return Bounds4(
     min(min(min(c000, c100), min(c010, c110)), min(min(c001, c101), min(c011, c111))),
     max(max(max(c000, c100), max(c010, c110)), max(max(c001, c101), max(c011, c111))),
   );
 }
 
-// MacCormack on one scalar. Overshoot falls back to the semi-Lagrangian value.
-fn correct_scalar(src: texture_3d<f32>, hat: texture_3d<f32>, pos: vec3<f32>, vel: vec3<f32>) -> f32 {
+// MacCormack on density, temperature, and fuel. Overshoot on a channel falls back to that channel's semi-Lagrangian value.
+fn correct_scalars(src: texture_3d<f32>, hat: texture_3d<f32>, pos: vec3<f32>, vel: vec3<f32>) -> vec4<f32> {
   let coord = vec3<i32>(pos);
-  let predicted = textureLoad(hat, coord, 0).x;
-  let backward = sample_tex(hat, pos + DT * vel).x;
-  let corrected = predicted + 0.5 * (textureLoad(src, coord, 0).x - backward);
-  let bounds = sample_bounds(src, pos - DT * vel);
-  let overshoot = corrected < bounds.lo || corrected > bounds.hi;
+  let predicted = textureLoad(hat, coord, 0);
+  let backward = sample_tex(hat, pos + DT * vel);
+  let corrected = predicted + 0.5 * (textureLoad(src, coord, 0) - backward);
+  let bounds = sample_bounds4(src, pos - DT * vel);
+  let overshoot = (corrected < bounds.lo) | (corrected > bounds.hi);
   return select(corrected, predicted, overshoot);
 }
 
-@group(0) @binding(0) var density_read: texture_3d<f32>;
-@group(0) @binding(1) var velocity_read: texture_3d<f32>;
-@group(0) @binding(2) var density_hat: texture_storage_3d<r32float, write>;
-@group(0) @binding(3) var velocity_hat: texture_storage_3d<rgba32float, write>;
+// Velocity is stored in coarse voxels. Scale it into the scalar grid, sampling in normalized UVW so the hardware filter upsamples it.
+fn velocity_at_scalar(velocity_tex: texture_3d<f32>, velocity_sampler: sampler, scalar_size: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
+  let uvw = (pos + 0.5) / scalar_size;
+  let vel = textureSampleLevel(velocity_tex, velocity_sampler, uvw, 0.0).xyz;
+  let vel_size = vec3<f32>(textureDimensions(velocity_tex));
+  return vel * (scalar_size / vel_size);
+}
 
-// Pass B predictor. hat(pos) = value(pos - dt * vel). Pressure is not advected.
+@group(0) @binding(0) var scalar_read: texture_3d<f32>;
+@group(0) @binding(1) var scalar_velocity: texture_3d<f32>;
+@group(0) @binding(2) var scalar_sampler: sampler;
+@group(0) @binding(3) var scalar_hat: texture_storage_3d<rgba32float, write>;
+
+// Predictor for the scalar grid. hat(pos) = scalars(pos - dt * vel).
 @compute @workgroup_size(4, 4, 4)
-fn advect(@builtin(global_invocation_id) id: vec3<u32>) {
-  let size = textureDimensions(density_read);
+fn advect_scalar(@builtin(global_invocation_id) id: vec3<u32>) {
+  let size = textureDimensions(scalar_read);
+  if (any(id >= size)) {
+    return;
+  }
+
+  let pos = vec3<f32>(id);
+  let vel = velocity_at_scalar(scalar_velocity, scalar_sampler, vec3<f32>(size), pos);
+  let src = pos - DT * vel;
+  textureStore(scalar_hat, vec3<i32>(id), sample_tex(scalar_read, src));
+}
+
+@group(0) @binding(4) var velocity_read: texture_3d<f32>;
+@group(0) @binding(5) var velocity_write: texture_storage_3d<rgba32float, write>;
+
+// Predictor for the velocity grid. Velocity stays semi-Lagrangian, in its own voxels.
+@compute @workgroup_size(4, 4, 4)
+fn advect_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
+  let size = textureDimensions(velocity_read);
   if (any(id >= size)) {
     return;
   }
@@ -75,49 +100,37 @@ fn advect(@builtin(global_invocation_id) id: vec3<u32>) {
   let pos = vec3<f32>(id);
   let vel = sample_tex(velocity_read, pos).xyz;
   let src = pos - DT * vel;
-  let coord = vec3<i32>(id);
-
-
-
-  textureStore(density_hat, coord, vec4(sample_tex(density_read, src).x));
-  textureStore(velocity_hat, coord, sample_tex(velocity_read, src));
+  textureStore(velocity_write, vec3<i32>(id), sample_tex(velocity_read, src));
 }
 
-// Bindings start at 4 so this entry point can share the module with the predictor.
-@group(0) @binding(4) var mac_density_read: texture_3d<f32>;
-@group(0) @binding(5) var mac_velocity_read: texture_3d<f32>;
-@group(0) @binding(6) var mac_density_hat: texture_3d<f32>;
-@group(0) @binding(7) var mac_velocity_hat: texture_3d<f32>;
-@group(0) @binding(8) var density_write: texture_storage_3d<r32float, write>;
-@group(0) @binding(9) var velocity_write: texture_storage_3d<rgba32float, write>;
+// Bindings start at 6 so this entry point can share the module with the predictors.
+@group(0) @binding(6) var mac_scalar_read: texture_3d<f32>;
+@group(0) @binding(7) var mac_velocity: texture_3d<f32>;
+@group(0) @binding(8) var mac_sampler: sampler;
+@group(0) @binding(9) var mac_scalar_hat: texture_3d<f32>;
+@group(0) @binding(10) var mac_scalar_write: texture_storage_3d<rgba32float, write>;
 
-// Pass B corrector. Density uses MacCormack. Velocity stays the semi-Lagrangian hat.
+// Corrector. Scalars use MacCormack. Velocity was already written by advect_velocity.
 const DISSIPATION = 0.045; // Increase to fade smoke faster (e.g. 0.005 = slow, 0.03 = fast)
 
 @compute @workgroup_size(4, 4, 4)
 fn maccormack(@builtin(global_invocation_id) id: vec3<u32>) {
-  let size = textureDimensions(mac_density_read);
+  let size = textureDimensions(mac_scalar_read);
   if (any(id >= size)) {
     return;
   }
 
-  // Clear outer 2-voxel border so smoke exits cleanly instead of pooling on the walls
-  if (any(id <= vec3u(1u)) || any(id >= size - vec3u(2u))) {
-    textureStore(density_write, vec3<i32>(id), vec4f(0.0));
-    textureStore(velocity_write, vec3<i32>(id), textureLoad(mac_velocity_hat, vec3<i32>(id), 0));
+  // Two velocity voxels of margin, measured on this grid, so smoke still exits instead of pooling on the walls.
+  let margin = 2u * (size / textureDimensions(mac_velocity));
+  if (any(id < margin) || any(id + margin >= size)) {
+    textureStore(mac_scalar_write, vec3<i32>(id), vec4<f32>(0.0));
     return;
   }
 
   let pos = vec3<f32>(id);
-  let vel = sample_tex(mac_velocity_read, pos).xyz;
-  let coord = vec3<i32>(id);
+  let vel = velocity_at_scalar(mac_velocity, mac_sampler, vec3<f32>(size), pos);
 
-  // 1. Compute MacCormack advected density
-  var density = correct_scalar(mac_density_read, mac_density_hat, pos, vel);
-
-  // 2. Apply exponential dissipation (using your DT = 0.5 constant)
-  density *= exp(-DISSIPATION * DT);
-
-  textureStore(density_write, coord, vec4f(density));
-  textureStore(velocity_write, coord, textureLoad(mac_velocity_hat, coord, 0));
+  var advected = correct_scalars(mac_scalar_read, mac_scalar_hat, pos, vel);
+  advected.x *= exp(-DISSIPATION * DT);
+  textureStore(mac_scalar_write, vec3<i32>(id), advected);
 }

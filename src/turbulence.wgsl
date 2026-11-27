@@ -107,6 +107,7 @@ fn vorticity(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(2) var density_in: texture_3d<f32>;
 @group(0) @binding(3) var velocity_out: texture_storage_3d<rgba32float, write>;
 @group(0) @binding(4) var<uniform> turbulence: Turbulence;
+@group(0) @binding(5) var density_sampler: sampler;
 
 fn vorticity_at(coord: vec3<i32>, size: vec3<i32>) -> vec3<f32> {
   if (any(coord < vec3<i32>(0)) || any(coord >= size)) {
@@ -148,7 +149,9 @@ fn confine(@builtin(global_invocation_id) id: vec3<u32>) {
   let wall = id.x == 0u || id.y == 0u || id.z == 0u
     || id.x + 1u == size_u.x || id.y + 1u == size_u.y || id.z + 1u == size_u.z;
   if (!wall) {
-    let mask = smoothstep(0.04, 0.22, textureLoad(density_in, c, 0).x);
+    // Density lives on the fine grid. Sample it in the same normalized space as the velocity cell.
+    let uvw = (vec3<f32>(c) + 0.5) / vec3<f32>(size);
+    let mask = smoothstep(0.04, 0.22, textureSampleLevel(density_in, density_sampler, uvw, 0.0).r);
     var force = vec3<f32>(0.0);
     if (turbulence.noise > 0.0) {
       var kick = turbulence.noise * curl_noise(vec3<f32>(id), turbulence.time);

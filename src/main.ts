@@ -10,7 +10,8 @@ import residualShader from "./residual.wgsl?raw";
 import restrictShader from "./restrict.wgsl?raw";
 import turbulenceShader from "./turbulence.wgsl?raw";
 
-const RESOLUTIONS = [64, 128, 256, 384, 512];
+const VELOCITY_RES = 128;
+const SCALAR_RES = 256;
 const SMOOTH_STEPS = 4;
 const COARSE_STEPS = 20;
 // Matches DT in advect.wgsl. Forces and the noise clock advance by one fluid step per frame.
@@ -27,10 +28,9 @@ const confineLabel = document.querySelector("#confine-label");
 const curlInput = document.querySelector<HTMLInputElement>("#curl");
 const curlLabel = document.querySelector("#curl-label");
 const modeLabel = document.querySelector("#mode");
-const resolution = document.querySelector("#resolution");
-const resolutionError = document.querySelector("#resolution-error");
-if (!canvas || !stats || !sliceInput || !sliceLabel || !radiusInput || !radiusLabel || !confineInput || !confineLabel || !curlInput || !curlLabel || !modeLabel || !resolution || !resolutionError) {
-  throw new Error("Missing canvas, #stats, #slice, #radius, #confine, #curl, #mode, or #resolution.");
+const resolutionLabel = document.querySelector("#resolution-label");
+if (!canvas || !stats || !sliceInput || !sliceLabel || !radiusInput || !radiusLabel || !confineInput || !confineLabel || !curlInput || !curlLabel || !modeLabel || !resolutionLabel) {
+  throw new Error("Missing canvas, #stats, #slice, #radius, #confine, #curl, #mode, or #resolution-label.");
 }
 
 const MODE_NAMES = ["density", "velocity", "pressure"];
@@ -75,12 +75,13 @@ try {
   });
 
   type Fields = {
-    grid: number;
-    density: GridPair;
+    velocitySize: number;
+    scalarSize: number;
+    scalars: GridPair;
     velocity: GridPair;
     pressure: GridPair;
     divergenceGrid: GPUTexture;
-    densityHat: GPUTexture;
+    scalarHat: GPUTexture;
     velocityHat: GPUTexture;
     coarse: Level[];
   };
@@ -108,10 +109,10 @@ try {
     layout: pipeline.getBindGroupLayout(0),
     entries: resources.map((resource, index) => ({ binding: firstBinding + index, resource })),
   });
-  const dispatch = (encoder: GPUCommandEncoder, pipeline: GPUComputePipeline, resources: GPUBindingResource[], size: number) => {
+  const dispatch = (encoder: GPUCommandEncoder, pipeline: GPUComputePipeline, resources: GPUBindingResource[], size: number, firstBinding = 0) => {
     const pass = encoder.beginComputePass();
     pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bind(pipeline, resources));
+    pass.setBindGroup(0, bind(pipeline, resources, firstBinding));
     const n = Math.ceil(size / 4);
     pass.dispatchWorkgroups(n, n, n);
     pass.end();
@@ -130,9 +131,11 @@ try {
 
   const clearScalar = await shader(clearShader, "clear_scalar");
   const clearVector = await shader(clearShader, "clear_vector");
-  const advect = await shader(advectShader, "advect");
+  const advectScalar = await shader(advectShader, "advect_scalar");
+  const advectVelocity = await shader(advectShader, "advect_velocity");
   const maccormack = await shader(advectShader, "maccormack");
-  const emit = await shader(emitShader, "emit");
+  const emitScalar = await shader(emitShader, "emit_scalar");
+  const emitVelocity = await shader(emitShader, "emit_velocity");
   const divergence = await shader(divergenceShader, "divergence");
   const jacobi = await shader(jacobiShader, "jacobi");
   const residual = await shader(residualShader, "residual");
@@ -143,25 +146,9 @@ try {
   const confine = await shader(turbulenceShader, "confine");
   const present = await shader(presentShader, "present");
 
-  const destroyFields = (current: Fields) => {
-    current.density.read.destroy();
-    current.density.write.destroy();
-    current.velocity.read.destroy();
-    current.velocity.write.destroy();
-    current.pressure.read.destroy();
-    current.pressure.write.destroy();
-    current.divergenceGrid.destroy();
-    current.densityHat.destroy();
-    current.velocityHat.destroy();
-    for (const level of current.coarse) {
-      level.pressure.read.destroy();
-      level.pressure.write.destroy();
-      level.rhs.destroy();
-    }
-  };
-  const makeFields = (grid: number): Fields => {
+  const makeFields = (): Fields => {
     const usage = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
-    const makePair = (label: string, format: GPUTextureFormat, size = grid): GridPair => ({
+    const makePair = (label: string, format: GPUTextureFormat, size: number): GridPair => ({
       read: device.createTexture({
         label: `${label} read`,
         size: [size, size, size],
@@ -184,34 +171,38 @@ try {
       format: "r32float",
       usage,
     });
+    const velocitySize = VELOCITY_RES;
+    const scalarSize = SCALAR_RES;
+    // rgba32float scalars: r density, g temperature, b fuel.
     const created: Fields = {
-      grid,
-      density: makePair("density", "r32float"),
-      velocity: makePair("velocity", "rgba32float"),
-      pressure: makePair("pressure", "r32float"),
+      velocitySize,
+      scalarSize,
+      scalars: makePair("scalars", "rgba32float", scalarSize),
+      velocity: makePair("velocity", "rgba32float", velocitySize),
+      pressure: makePair("pressure", "r32float", velocitySize),
       divergenceGrid: device.createTexture({
         label: "divergence",
-        size: [grid, grid, grid],
+        size: [velocitySize, velocitySize, velocitySize],
         dimension: "3d",
         format: "r32float",
         usage,
       }),
-      densityHat: device.createTexture({
-        label: "density hat",
-        size: [grid, grid, grid],
+      scalarHat: device.createTexture({
+        label: "scalar hat",
+        size: [scalarSize, scalarSize, scalarSize],
         dimension: "3d",
-        format: "r32float",
+        format: "rgba32float",
         usage,
       }),
       velocityHat: device.createTexture({
         label: "velocity hat",
-        size: [grid, grid, grid],
+        size: [velocitySize, velocitySize, velocitySize],
         dimension: "3d",
         format: "rgba32float",
         usage,
       }),
       coarse: [1, 2, 3].map((shift) => {
-        const size = grid >> shift;
+        const size = velocitySize >> shift;
         return {
           size,
           pressure: makePair(`pressure ${size}`, "r32float", size),
@@ -228,12 +219,12 @@ try {
       pass.dispatchWorkgroups(n, n, n);
       pass.end();
     };
-    clear(created.density.read, clearScalar, grid);
-    clear(created.density.write, clearScalar, grid);
-    clear(created.velocity.read, clearVector, grid);
-    clear(created.velocity.write, clearVector, grid);
-    clear(created.pressure.read, clearScalar, grid);
-    clear(created.pressure.write, clearScalar, grid);
+    clear(created.scalars.read, clearVector, scalarSize);
+    clear(created.scalars.write, clearVector, scalarSize);
+    clear(created.velocity.read, clearVector, velocitySize);
+    clear(created.velocity.write, clearVector, velocitySize);
+    clear(created.pressure.read, clearScalar, velocitySize);
+    clear(created.pressure.write, clearScalar, velocitySize);
     for (const level of created.coarse) {
       clear(level.pressure.read, clearScalar, level.size);
       clear(level.pressure.write, clearScalar, level.size);
@@ -257,20 +248,17 @@ try {
   curlInput.addEventListener("input", () => showTune(curlInput, curlLabel));
 
   const emitterBuffer = device.createBuffer({
-    size: 16,
+    size: 32,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const emitterValue = new Float32Array(4);
+  // center.xyz, radius, vel_size.xyz, pad. center and radius are velocity voxels.
+  const emitterValue = new Float32Array(8);
   let radiusFraction = 1 / 8;
   const writeEmitter = () => {
     device.queue.writeBuffer(emitterBuffer, 0, emitterValue);
   };
-  const showResolution = (grid: number) => {
-    for (const button of resolution.querySelectorAll("button")) {
-      button.classList.toggle("active", Number(button.dataset.grid) === grid);
-    }
-  };
-  const configureGrid = (grid: number) => {
+  const configureGrid = () => {
+    const grid = VELOCITY_RES;
     sliceInput.max = String(grid - 1);
     sliceInput.value = String(grid >> 1);
     sliceLabel.textContent = sliceInput.value;
@@ -283,20 +271,22 @@ try {
     emitterValue[1] = (grid * 10) / 64;
     emitterValue[2] = Number(sliceInput.value);
     emitterValue[3] = radius;
+    emitterValue[4] = grid;
+    emitterValue[5] = grid;
+    emitterValue[6] = grid;
     writeEmitter();
-    showResolution(grid);
-    resolutionError.textContent = "";
+    resolutionLabel.textContent = `vel ${VELOCITY_RES} · scalar ${SCALAR_RES}`;
   };
 
-  let fields = makeFields(RESOLUTIONS[0]);
-  configureGrid(fields.grid);
+  const fields = makeFields();
+  configureGrid();
   sliceInput.addEventListener("input", () => {
     emitterValue[2] = Number(sliceInput.value);
     writeEmitter();
   });
   radiusInput.addEventListener("input", () => {
     const radius = Number(radiusInput.value);
-    radiusFraction = radius / fields.grid;
+    radiusFraction = radius / VELOCITY_RES;
     radiusLabel.textContent = radiusInput.value;
     emitterValue[3] = radius;
     writeEmitter();
@@ -319,7 +309,7 @@ try {
     }
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    const grid = fields.grid;
+    const grid = VELOCITY_RES;
     const u = (event.clientX - rect.left) / rect.width;
     const v = (event.clientY - rect.top) / rect.height;
     emitterValue[0] = Math.min(grid - 1, Math.max(0, u * grid));
@@ -331,22 +321,6 @@ try {
     event.preventDefault();
     distance = Math.min(8, Math.max(0.75, distance * Math.exp(event.deltaY * 0.001)));
   }, { passive: false });
-  resolution.addEventListener("click", (event) => {
-    if (!(event.target instanceof Element)) return;
-    const button = event.target.closest("button");
-    if (!button || !resolution.contains(button)) return;
-    const grid = Number(button.dataset.grid);
-    if (!RESOLUTIONS.includes(grid) || grid === fields.grid) return;
-    try {
-      const next = makeFields(grid);
-      destroyFields(fields);
-      fields = next;
-      configureGrid(grid);
-    } catch (error) {
-      resolutionError.textContent = error instanceof Error ? error.message : String(error);
-    }
-  });
-
   const linearSampler = device.createSampler({
     label: "density",
     magFilter: "linear",
@@ -402,8 +376,7 @@ try {
   let sampleFrames = 0;
 
   const frame = () => {
-    const { density, velocity, pressure, divergenceGrid, densityHat, velocityHat, coarse, grid } = fields;
-    const groups = Math.ceil(grid / 4);
+    const { scalars, velocity, pressure, divergenceGrid, scalarHat, velocityHat, coarse, velocitySize, scalarSize } = fields;
     const scale = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.max(1, Math.floor(canvas.clientWidth * scale));
     const height = Math.max(1, Math.floor(canvas.clientHeight * scale));
@@ -414,16 +387,16 @@ try {
 
     const encoder = device.createCommandEncoder();
 
-    const advectPass = encoder.beginComputePass();
-    advectPass.setPipeline(advect);
-    advectPass.setBindGroup(0, bind(advect, [
-      density.read.createView(),
+    dispatch(encoder, advectScalar, [
+      scalars.read.createView(),
       velocity.read.createView(),
-      densityHat.createView(),
-      velocityHat.createView(),
-    ]));
-    advectPass.dispatchWorkgroups(groups, groups, groups);
-    advectPass.end();
+      linearSampler,
+      scalarHat.createView(),
+    ], scalarSize);
+    dispatch(encoder, advectVelocity, [
+      velocity.read.createView(),
+      velocity.write.createView(),
+    ], velocitySize, 4);
 
     const confinement = Number(confineInput.value);
     const curl = Number(curlInput.value);
@@ -434,19 +407,14 @@ try {
     simTime += DT;
     device.queue.writeBuffer(turbulenceBuffer, 0, turbulenceValue);
 
-    // Predictor bindings are 0-3; the corrector continues at 4.
-    const maccormackPass = encoder.beginComputePass();
-    maccormackPass.setPipeline(maccormack);
-    maccormackPass.setBindGroup(0, bind(maccormack, [
-      density.read.createView(),
+    // Scalar corrector bindings continue at 6.
+    dispatch(encoder, maccormack, [
+      scalars.read.createView(),
       velocity.read.createView(),
-      densityHat.createView(),
-      velocityHat.createView(),
-      density.write.createView(),
-      velocity.write.createView(),
-    ], 4));
-    maccormackPass.dispatchWorkgroups(groups, groups, groups);
-    maccormackPass.end();
+      linearSampler,
+      scalarHat.createView(),
+      scalars.write.createView(),
+    ], scalarSize, 6);
 
     // Sharpen the ring and wrinkle it at the voxel scale before the emitter
     // overwrites the source and the projection removes the extra divergence.
@@ -456,43 +424,38 @@ try {
         dispatch(encoder, vorticity, [
           velocity.read.createView(),
           velocityHat.createView(),
-        ], grid);
+        ], velocitySize);
       }
       dispatch(encoder, confine, [
         velocity.read.createView(),
         velocityHat.createView(),
-        density.write.createView(),
+        scalars.write.createView(),
         velocity.write.createView(),
         { buffer: turbulenceBuffer },
-      ], grid);
+        linearSampler,
+      ], velocitySize);
     }
 
-    const emitPass = encoder.beginComputePass();
-    emitPass.setPipeline(emit);
-    emitPass.setBindGroup(0, bind(emit, [
-      density.write.createView(),
+    dispatch(encoder, emitScalar, [
+      scalars.write.createView(),
+      { buffer: emitterBuffer },
+    ], scalarSize);
+    dispatch(encoder, emitVelocity, [
       velocity.write.createView(),
       { buffer: emitterBuffer },
-    ]));
-    emitPass.dispatchWorkgroups(groups, groups, groups);
-    emitPass.end();
+    ], velocitySize, 2);
 
-    swap(density);
+    swap(scalars);
     swap(velocity);
 
-    const divergenceView = divergenceGrid.createView();
-    const divergencePass = encoder.beginComputePass();
-    divergencePass.setPipeline(divergence);
-    divergencePass.setBindGroup(0, bind(divergence, [
+    dispatch(encoder, divergence, [
       velocity.read.createView(),
-      divergenceView,
-    ]));
-    divergencePass.dispatchWorkgroups(groups, groups, groups);
-    divergencePass.end();
+      divergenceGrid.createView(),
+    ], velocitySize);
 
     // One V-cycle. The fine pressure keeps last frame's solution; coarser levels solve a correction from zero.
     const levels: Level[] = [
-      { size: grid, pressure, rhs: divergenceGrid },
+      { size: velocitySize, pressure, rhs: divergenceGrid },
       ...coarse,
     ];
     for (let index = 0; index < levels.length - 1; index++) {
@@ -523,15 +486,11 @@ try {
       smooth(encoder, level, SMOOTH_STEPS);
     }
 
-    const gradientPass = encoder.beginComputePass();
-    gradientPass.setPipeline(subtract);
-    gradientPass.setBindGroup(0, bind(subtract, [
+    dispatch(encoder, subtract, [
       velocity.read.createView(),
       pressure.read.createView(),
       velocity.write.createView(),
-    ]));
-    gradientPass.dispatchWorkgroups(groups, groups, groups);
-    gradientPass.end();
+    ], velocitySize);
     swap(velocity);
 
     writeCamera();
@@ -540,7 +499,7 @@ try {
     drawPass.setPipeline(present);
     drawPass.setBindGroup(0, bind(present, [
       context.getCurrentTexture().createView(),
-      density.read.createView(),
+      scalars.read.createView(),
       linearSampler,
       { buffer: cameraBuffer },
     ]));
