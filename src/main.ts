@@ -60,6 +60,8 @@ try {
     velocity: GridPair;
     pressure: GridPair;
     divergenceGrid: GPUTexture;
+    densityHat: GPUTexture;
+    velocityHat: GPUTexture;
   };
 
   const swap = (pair: GridPair) => {
@@ -81,14 +83,15 @@ try {
       compute: { module, entryPoint },
     });
   };
-  const bind = (pipeline: GPUComputePipeline, resources: GPUBindingResource[]) => device.createBindGroup({
+  const bind = (pipeline: GPUComputePipeline, resources: GPUBindingResource[], firstBinding = 0) => device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
-    entries: resources.map((resource, binding) => ({ binding, resource })),
+    entries: resources.map((resource, index) => ({ binding: firstBinding + index, resource })),
   });
 
   const clearScalar = await shader(clearShader, "clear_scalar");
   const clearVector = await shader(clearShader, "clear_vector");
   const advect = await shader(advectShader, "advect");
+  const maccormack = await shader(advectShader, "maccormack");
   const emit = await shader(emitShader, "emit");
   const divergence = await shader(divergenceShader, "divergence");
   const jacobi = await shader(jacobiShader, "jacobi");
@@ -103,6 +106,8 @@ try {
     current.pressure.read.destroy();
     current.pressure.write.destroy();
     current.divergenceGrid.destroy();
+    current.densityHat.destroy();
+    current.velocityHat.destroy();
   };
   const makeFields = (grid: number): Fields => {
     const usage = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
@@ -132,6 +137,20 @@ try {
         size: [grid, grid, grid],
         dimension: "3d",
         format: "r32float",
+        usage,
+      }),
+      densityHat: device.createTexture({
+        label: "density hat",
+        size: [grid, grid, grid],
+        dimension: "3d",
+        format: "r32float",
+        usage,
+      }),
+      velocityHat: device.createTexture({
+        label: "velocity hat",
+        size: [grid, grid, grid],
+        dimension: "3d",
+        format: "rgba32float",
         usage,
       }),
     };
@@ -206,7 +225,7 @@ try {
   let sampleFrames = 0;
 
   const frame = () => {
-    const { density, velocity, pressure, divergenceGrid, grid } = fields;
+    const { density, velocity, pressure, divergenceGrid, densityHat, velocityHat, grid } = fields;
     const groups = Math.ceil(grid / 4);
     const scale = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.max(1, Math.floor(canvas.clientWidth * scale));
@@ -223,13 +242,25 @@ try {
     advectPass.setBindGroup(0, bind(advect, [
       density.read.createView(),
       velocity.read.createView(),
-      pressure.read.createView(),
-      density.write.createView(),
-      velocity.write.createView(),
-      pressure.write.createView(),
+      densityHat.createView(),
+      velocityHat.createView(),
     ]));
     advectPass.dispatchWorkgroups(groups, groups, groups);
     advectPass.end();
+
+    // Predictor bindings are 0-3; the corrector continues at 4.
+    const maccormackPass = encoder.beginComputePass();
+    maccormackPass.setPipeline(maccormack);
+    maccormackPass.setBindGroup(0, bind(maccormack, [
+      density.read.createView(),
+      velocity.read.createView(),
+      densityHat.createView(),
+      velocityHat.createView(),
+      density.write.createView(),
+      velocity.write.createView(),
+    ], 4));
+    maccormackPass.dispatchWorkgroups(groups, groups, groups);
+    maccormackPass.end();
 
     const emitPass = encoder.beginComputePass();
     emitPass.setPipeline(emit);
@@ -243,7 +274,6 @@ try {
 
     swap(density);
     swap(velocity);
-    swap(pressure);
 
     const divergenceView = divergenceGrid.createView();
     const divergencePass = encoder.beginComputePass();
