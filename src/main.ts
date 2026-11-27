@@ -55,7 +55,13 @@ type Level = { size: number; pressure: GridPair; rhs: GPUTexture };
 
 try {
   const adapter = await navigator.gpu?.requestAdapter();
-  const device = await adapter?.requestDevice();
+  if (!adapter) throw new Error("WebGPU is not available.");
+  if (!adapter.features.has("float32-filterable")) {
+    throw new Error("float32-filterable is not available.");
+  }
+  const device = await adapter.requestDevice({
+    requiredFeatures: ["float32-filterable"],
+  });
   if (!device) throw new Error("WebGPU is not available.");
   device.addEventListener("uncapturederror", (event) => console.error(event.error));
 
@@ -295,7 +301,22 @@ try {
     emitterValue[3] = radius;
     writeEmitter();
   });
+  // Orbit around the unit cube at the origin. Pitch stays off ±90° so the basis stays defined.
+  let yaw = 0.8;
+  let pitch = 0.35;
+  let distance = 2.4;
+  const pitchLimit = Math.PI / 2 - 0.02;
+  canvas.style.touchAction = "none";
+  canvas.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    canvas.setPointerCapture(event.pointerId);
+  });
   canvas.addEventListener("pointermove", (event) => {
+    if ((event.buttons & 1) !== 0) {
+      yaw -= event.movementX * 0.005;
+      pitch = Math.min(pitchLimit, Math.max(-pitchLimit, pitch + event.movementY * 0.005));
+      return;
+    }
     const rect = canvas.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const grid = fields.grid;
@@ -306,6 +327,10 @@ try {
     emitterValue[2] = Number(sliceInput.value);
     writeEmitter();
   });
+  canvas.addEventListener("wheel", (event) => {
+    event.preventDefault();
+    distance = Math.min(8, Math.max(0.75, distance * Math.exp(event.deltaY * 0.001)));
+  }, { passive: false });
   resolution.addEventListener("click", (event) => {
     if (!(event.target instanceof Element)) return;
     const button = event.target.closest("button");
@@ -322,11 +347,55 @@ try {
     }
   });
 
-  const viewBuffer = device.createBuffer({
-    size: 16,
+  const linearSampler = device.createSampler({
+    label: "density",
+    magFilter: "linear",
+    minFilter: "linear",
+    mipmapFilter: "nearest",
+    addressModeU: "clamp-to-edge",
+    addressModeV: "clamp-to-edge",
+    addressModeW: "clamp-to-edge",
+  });
+
+  // Four vec3 uniforms, each padded to 16 bytes: pos, right, up, forward.
+  const cameraBuffer = device.createBuffer({
+    size: 64,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const viewValue = new Uint32Array([Number(sliceInput.value), mode]);
+  const cameraValue = new Float32Array(16);
+  const writeCamera = () => {
+    const cosPitch = Math.cos(pitch);
+    const sinPitch = Math.sin(pitch);
+    const cosYaw = Math.cos(yaw);
+    const sinYaw = Math.sin(yaw);
+    const x = distance * cosPitch * sinYaw;
+    const y = distance * sinPitch;
+    const z = distance * cosPitch * cosYaw;
+    const forwardLength = Math.hypot(x, y, z);
+    const fx = -x / forwardLength;
+    const fy = -y / forwardLength;
+    const fz = -z / forwardLength;
+    let rx = -fz;
+    let ry = 0;
+    let rz = fx;
+    const rightLength = Math.hypot(rx, ry, rz);
+    rx /= rightLength;
+    ry /= rightLength;
+    rz /= rightLength;
+    cameraValue[0] = x;
+    cameraValue[1] = y;
+    cameraValue[2] = z;
+    cameraValue[4] = rx;
+    cameraValue[5] = ry;
+    cameraValue[6] = rz;
+    cameraValue[8] = ry * fz - rz * fy;
+    cameraValue[9] = rz * fx - rx * fz;
+    cameraValue[10] = rx * fy - ry * fx;
+    cameraValue[12] = fx;
+    cameraValue[13] = fy;
+    cameraValue[14] = fz;
+    device.queue.writeBuffer(cameraBuffer, 0, cameraValue);
+  };
 
   let last = performance.now();
   let sampleMs = 0;
@@ -465,18 +534,15 @@ try {
     gradientPass.end();
     swap(velocity);
 
-    viewValue[0] = Number(sliceInput.value);
-    viewValue[1] = mode;
-    device.queue.writeBuffer(viewBuffer, 0, viewValue);
+    writeCamera();
 
     const drawPass = encoder.beginComputePass();
     drawPass.setPipeline(present);
     drawPass.setBindGroup(0, bind(present, [
       context.getCurrentTexture().createView(),
       density.read.createView(),
-      velocity.read.createView(),
-      pressure.read.createView(),
-      { buffer: viewBuffer },
+      linearSampler,
+      { buffer: cameraBuffer },
     ]));
     drawPass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
     drawPass.end();
