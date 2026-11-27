@@ -5,9 +5,13 @@ import emitShader from "./emit.wgsl?raw";
 import gradientShader from "./gradient.wgsl?raw";
 import jacobiShader from "./jacobi.wgsl?raw";
 import presentShader from "./present.wgsl?raw";
+import prolongateShader from "./prolongate.wgsl?raw";
+import residualShader from "./residual.wgsl?raw";
+import restrictShader from "./restrict.wgsl?raw";
 
 const RESOLUTIONS = [64, 128, 256, 384, 512];
-const PRESSURE_ITERATIONS = 30;
+const SMOOTH_STEPS = 4;
+const COARSE_STEPS = 20;
 
 const canvas = document.querySelector("canvas");
 const stats = document.querySelector("#stats");
@@ -38,6 +42,7 @@ sliceInput.addEventListener("input", () => {
 });
 
 type GridPair = { read: GPUTexture; write: GPUTexture };
+type Level = { size: number; pressure: GridPair; rhs: GPUTexture };
 
 try {
   const adapter = await navigator.gpu?.requestAdapter();
@@ -62,6 +67,7 @@ try {
     divergenceGrid: GPUTexture;
     densityHat: GPUTexture;
     velocityHat: GPUTexture;
+    coarse: Level[];
   };
 
   const swap = (pair: GridPair) => {
@@ -87,6 +93,25 @@ try {
     layout: pipeline.getBindGroupLayout(0),
     entries: resources.map((resource, index) => ({ binding: firstBinding + index, resource })),
   });
+  const dispatch = (encoder: GPUCommandEncoder, pipeline: GPUComputePipeline, resources: GPUBindingResource[], size: number) => {
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bind(pipeline, resources));
+    const n = Math.ceil(size / 4);
+    pass.dispatchWorkgroups(n, n, n);
+    pass.end();
+  };
+  // Even iteration counts leave the latest pressure in `read`, which prolongation samples.
+  const smooth = (encoder: GPUCommandEncoder, level: Level, iterations: number) => {
+    for (let iteration = 0; iteration < iterations; iteration++) {
+      dispatch(encoder, jacobi, [
+        level.pressure.read.createView(),
+        level.rhs.createView(),
+        level.pressure.write.createView(),
+      ], level.size);
+      swap(level.pressure);
+    }
+  };
 
   const clearScalar = await shader(clearShader, "clear_scalar");
   const clearVector = await shader(clearShader, "clear_vector");
@@ -95,6 +120,9 @@ try {
   const emit = await shader(emitShader, "emit");
   const divergence = await shader(divergenceShader, "divergence");
   const jacobi = await shader(jacobiShader, "jacobi");
+  const residual = await shader(residualShader, "residual");
+  const restrict = await shader(restrictShader, "coarsen");
+  const prolongate = await shader(prolongateShader, "prolongate");
   const subtract = await shader(gradientShader, "subtract");
   const present = await shader(presentShader, "present");
 
@@ -108,24 +136,36 @@ try {
     current.divergenceGrid.destroy();
     current.densityHat.destroy();
     current.velocityHat.destroy();
+    for (const level of current.coarse) {
+      level.pressure.read.destroy();
+      level.pressure.write.destroy();
+      level.rhs.destroy();
+    }
   };
   const makeFields = (grid: number): Fields => {
     const usage = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
-    const makePair = (label: string, format: GPUTextureFormat): GridPair => ({
+    const makePair = (label: string, format: GPUTextureFormat, size = grid): GridPair => ({
       read: device.createTexture({
         label: `${label} read`,
-        size: [grid, grid, grid],
+        size: [size, size, size],
         dimension: "3d",
         format,
         usage,
       }),
       write: device.createTexture({
         label: `${label} write`,
-        size: [grid, grid, grid],
+        size: [size, size, size],
         dimension: "3d",
         format,
         usage,
       }),
+    });
+    const scalar = (label: string, size: number) => device.createTexture({
+      label,
+      size: [size, size, size],
+      dimension: "3d",
+      format: "r32float",
+      usage,
     });
     const created: Fields = {
       grid,
@@ -153,22 +193,34 @@ try {
         format: "rgba32float",
         usage,
       }),
+      coarse: [1, 2, 3].map((shift) => {
+        const size = grid >> shift;
+        return {
+          size,
+          pressure: makePair(`pressure ${size}`, "r32float", size),
+          rhs: scalar(`rhs ${size}`, size),
+        };
+      }),
     };
     const encoder = device.createCommandEncoder();
-    const clear = (texture: GPUTexture, pipeline: GPUComputePipeline) => {
+    const clear = (texture: GPUTexture, pipeline: GPUComputePipeline, size: number) => {
       const pass = encoder.beginComputePass();
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, bind(pipeline, [texture.createView()]));
-      const n = Math.ceil(grid / 4);
+      const n = Math.ceil(size / 4);
       pass.dispatchWorkgroups(n, n, n);
       pass.end();
     };
-    clear(created.density.read, clearScalar);
-    clear(created.density.write, clearScalar);
-    clear(created.velocity.read, clearVector);
-    clear(created.velocity.write, clearVector);
-    clear(created.pressure.read, clearScalar);
-    clear(created.pressure.write, clearScalar);
+    clear(created.density.read, clearScalar, grid);
+    clear(created.density.write, clearScalar, grid);
+    clear(created.velocity.read, clearVector, grid);
+    clear(created.velocity.write, clearVector, grid);
+    clear(created.pressure.read, clearScalar, grid);
+    clear(created.pressure.write, clearScalar, grid);
+    for (const level of created.coarse) {
+      clear(level.pressure.read, clearScalar, level.size);
+      clear(level.pressure.write, clearScalar, level.size);
+    }
     device.queue.submit([encoder.finish()]);
     return created;
   };
@@ -225,7 +277,7 @@ try {
   let sampleFrames = 0;
 
   const frame = () => {
-    const { density, velocity, pressure, divergenceGrid, densityHat, velocityHat, grid } = fields;
+    const { density, velocity, pressure, divergenceGrid, densityHat, velocityHat, coarse, grid } = fields;
     const groups = Math.ceil(grid / 4);
     const scale = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.max(1, Math.floor(canvas.clientWidth * scale));
@@ -285,17 +337,37 @@ try {
     divergencePass.dispatchWorkgroups(groups, groups, groups);
     divergencePass.end();
 
-    for (let iteration = 0; iteration < PRESSURE_ITERATIONS; iteration++) {
-      const jacobiPass = encoder.beginComputePass();
-      jacobiPass.setPipeline(jacobi);
-      jacobiPass.setBindGroup(0, bind(jacobi, [
-        pressure.read.createView(),
-        divergenceView,
-        pressure.write.createView(),
-      ]));
-      jacobiPass.dispatchWorkgroups(groups, groups, groups);
-      jacobiPass.end();
-      swap(pressure);
+    // One V-cycle. The fine pressure keeps last frame's solution; coarser levels solve a correction from zero.
+    const levels: Level[] = [
+      { size: grid, pressure, rhs: divergenceGrid },
+      ...coarse,
+    ];
+    for (let index = 0; index < levels.length - 1; index++) {
+      const level = levels[index];
+      const next = levels[index + 1];
+      smooth(encoder, level, SMOOTH_STEPS);
+      dispatch(encoder, residual, [
+        level.pressure.read.createView(),
+        level.rhs.createView(),
+        level.pressure.write.createView(),
+      ], level.size);
+      dispatch(encoder, restrict, [
+        level.pressure.write.createView(),
+        next.rhs.createView(),
+      ], next.size);
+      dispatch(encoder, clearScalar, [next.pressure.read.createView()], next.size);
+    }
+    smooth(encoder, levels[levels.length - 1], COARSE_STEPS);
+    for (let index = levels.length - 2; index >= 0; index--) {
+      const level = levels[index];
+      const next = levels[index + 1];
+      dispatch(encoder, prolongate, [
+        level.pressure.read.createView(),
+        next.pressure.read.createView(),
+        level.pressure.write.createView(),
+      ], level.size);
+      swap(level.pressure);
+      smooth(encoder, level, SMOOTH_STEPS);
     }
 
     const gradientPass = encoder.beginComputePass();
