@@ -77,6 +77,8 @@ fn advect(@builtin(global_invocation_id) id: vec3<u32>) {
   let src = pos - DT * vel;
   let coord = vec3<i32>(id);
 
+
+
   textureStore(density_hat, coord, vec4(sample_tex(density_read, src).x));
   textureStore(velocity_hat, coord, sample_tex(velocity_read, src));
 }
@@ -90,6 +92,8 @@ fn advect(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(9) var velocity_write: texture_storage_3d<rgba32float, write>;
 
 // Pass B corrector. Density uses MacCormack. Velocity stays the semi-Lagrangian hat.
+const DISSIPATION = 0.045; // Increase to fade smoke faster (e.g. 0.005 = slow, 0.03 = fast)
+
 @compute @workgroup_size(4, 4, 4)
 fn maccormack(@builtin(global_invocation_id) id: vec3<u32>) {
   let size = textureDimensions(mac_density_read);
@@ -97,10 +101,23 @@ fn maccormack(@builtin(global_invocation_id) id: vec3<u32>) {
     return;
   }
 
+  // Clear outer 2-voxel border so smoke exits cleanly instead of pooling on the walls
+  if (any(id <= vec3u(1u)) || any(id >= size - vec3u(2u))) {
+    textureStore(density_write, vec3<i32>(id), vec4f(0.0));
+    textureStore(velocity_write, vec3<i32>(id), textureLoad(mac_velocity_hat, vec3<i32>(id), 0));
+    return;
+  }
+
   let pos = vec3<f32>(id);
   let vel = sample_tex(mac_velocity_read, pos).xyz;
   let coord = vec3<i32>(id);
 
-  textureStore(density_write, coord, vec4(correct_scalar(mac_density_read, mac_density_hat, pos, vel)));
+  // 1. Compute MacCormack advected density
+  var density = correct_scalar(mac_density_read, mac_density_hat, pos, vel);
+
+  // 2. Apply exponential dissipation (using your DT = 0.5 constant)
+  density *= exp(-DISSIPATION * DT);
+
+  textureStore(density_write, coord, vec4f(density));
   textureStore(velocity_write, coord, textureLoad(mac_velocity_hat, coord, 0));
 }
