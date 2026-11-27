@@ -1,4 +1,5 @@
 import advectShader from "./advect.wgsl?raw";
+import boundaryShader from "./boundary.wgsl?raw";
 import clearShader from "./clear.wgsl?raw";
 import divergenceShader from "./divergence.wgsl?raw";
 import emitShader from "./emit.wgsl?raw";
@@ -16,21 +17,23 @@ const SMOOTH_STEPS = 4;
 const COARSE_STEPS = 20;
 // Matches DT in advect.wgsl. Forces and the noise clock advance by one fluid step per frame.
 const DT = 0.5;
+// Cursor stamps this many times its speed on the view plane. Above 1 throws past the brush.
+const INJECT_GAIN = 2;
 
 const canvas = document.querySelector("canvas");
 const stats = document.querySelector("#stats");
-const sliceInput = document.querySelector<HTMLInputElement>("#slice");
-const sliceLabel = document.querySelector("#slice-label");
 const radiusInput = document.querySelector<HTMLInputElement>("#radius");
 const radiusLabel = document.querySelector("#radius-label");
 const confineInput = document.querySelector<HTMLInputElement>("#confine");
 const confineLabel = document.querySelector("#confine-label");
 const curlInput = document.querySelector<HTMLInputElement>("#curl");
 const curlLabel = document.querySelector("#curl-label");
+const buoyancyInput = document.querySelector<HTMLInputElement>("#buoyancy");
+const buoyancyLabel = document.querySelector("#buoyancy-label");
 const modeLabel = document.querySelector("#mode");
 const resolutionLabel = document.querySelector("#resolution-label");
-if (!canvas || !stats || !sliceInput || !sliceLabel || !radiusInput || !radiusLabel || !confineInput || !confineLabel || !curlInput || !curlLabel || !modeLabel || !resolutionLabel) {
-  throw new Error("Missing canvas, #stats, #slice, #radius, #confine, #curl, #mode, or #resolution-label.");
+if (!canvas || !stats || !radiusInput || !radiusLabel || !confineInput || !confineLabel || !curlInput || !curlLabel || !buoyancyInput || !buoyancyLabel || !modeLabel || !resolutionLabel) {
+  throw new Error("Missing canvas, #stats, #radius, #confine, #curl, #buoyancy, #mode, or #resolution-label.");
 }
 
 const MODE_NAMES = ["density", "velocity", "pressure"];
@@ -43,11 +46,6 @@ window.addEventListener("keydown", (event) => {
   if (event.key !== "1" && event.key !== "2" && event.key !== "3") return;
   mode = Number(event.key);
   showMode();
-});
-
-sliceInput.min = "0";
-sliceInput.addEventListener("input", () => {
-  sliceLabel.textContent = sliceInput.value;
 });
 
 type GridPair = { read: GPUTexture; write: GPUTexture };
@@ -142,6 +140,7 @@ try {
   const restrict = await shader(restrictShader, "coarsen");
   const prolongate = await shader(prolongateShader, "prolongate");
   const subtract = await shader(gradientShader, "subtract");
+  const boundary = await shader(boundaryShader, "boundary");
   const vorticity = await shader(turbulenceShader, "vorticity");
   const confine = await shader(turbulenceShader, "confine");
   const present = await shader(presentShader, "present");
@@ -234,42 +233,43 @@ try {
   };
 
   const turbulenceBuffer = device.createBuffer({
-    size: 16,
+    size: 32,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const turbulenceValue = new Float32Array(4);
+  // confinement, noise, time, dt, buoyancy, then three pads so the uniform stays 32 bytes.
+  const turbulenceValue = new Float32Array(8);
   let simTime = 0;
   const showTune = (input: HTMLInputElement, label: Element) => {
     label.textContent = Number(input.value).toFixed(2);
   };
   showTune(confineInput, confineLabel);
   showTune(curlInput, curlLabel);
+  showTune(buoyancyInput, buoyancyLabel);
   confineInput.addEventListener("input", () => showTune(confineInput, confineLabel));
   curlInput.addEventListener("input", () => showTune(curlInput, curlLabel));
+  buoyancyInput.addEventListener("input", () => showTune(buoyancyInput, buoyancyLabel));
 
   const emitterBuffer = device.createBuffer({
-    size: 32,
+    size: 48,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  // center.xyz, radius, vel_size.xyz, pad. center and radius are velocity voxels.
-  const emitterValue = new Float32Array(8);
+  // center.xyz, radius, vel_size.xyz, pad, inject.xyz, pad.
+  // center and radius are velocity voxels. inject is cursor velocity in voxels per time unit.
+  const emitterValue = new Float32Array(12);
   let radiusFraction = 1 / 8;
   const writeEmitter = () => {
     device.queue.writeBuffer(emitterBuffer, 0, emitterValue);
   };
   const configureGrid = () => {
     const grid = VELOCITY_RES;
-    sliceInput.max = String(grid - 1);
-    sliceInput.value = String(grid >> 1);
-    sliceLabel.textContent = sliceInput.value;
     const radiusMax = Math.max(1, grid >> 1);
     const radius = Math.min(radiusMax, Math.max(1, Math.round(radiusFraction * grid)));
     radiusInput.max = String(radiusMax);
     radiusInput.value = String(radius);
     radiusLabel.textContent = radiusInput.value;
     emitterValue[0] = grid / 2;
-    emitterValue[1] = (grid * 10) / 64;
-    emitterValue[2] = Number(sliceInput.value);
+    emitterValue[1] = grid / 2;
+    emitterValue[2] = grid / 2;
     emitterValue[3] = radius;
     emitterValue[4] = grid;
     emitterValue[5] = grid;
@@ -280,10 +280,6 @@ try {
 
   const fields = makeFields();
   configureGrid();
-  sliceInput.addEventListener("input", () => {
-    emitterValue[2] = Number(sliceInput.value);
-    writeEmitter();
-  });
   radiusInput.addEventListener("input", () => {
     const radius = Number(radiusInput.value);
     radiusFraction = radius / VELOCITY_RES;
@@ -297,8 +293,25 @@ try {
   let distance = 2.4;
   const pitchLimit = Math.PI / 2 - 0.02;
   canvas.style.touchAction = "none";
+  // Screen position of the brush. Left-drag orbits and keeps the last point in place.
+  let cursorU = 0.5;
+  let cursorV = 0.5;
+  let prevU = 0.5;
+  let prevV = 0.5;
+  let pointerSeen = false;
+  let placeBrush = false;
+  let orbiting = false;
+  const pointerUv = (event: PointerEvent) => {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    return {
+      u: (event.clientX - rect.left) / rect.width,
+      v: (event.clientY - rect.top) / rect.height,
+    };
+  };
   canvas.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
+    orbiting = true;
     canvas.setPointerCapture(event.pointerId);
   });
   canvas.addEventListener("pointermove", (event) => {
@@ -307,16 +320,31 @@ try {
       pitch = Math.min(pitchLimit, Math.max(-pitchLimit, pitch + event.movementY * 0.005));
       return;
     }
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const grid = VELOCITY_RES;
-    const u = (event.clientX - rect.left) / rect.width;
-    const v = (event.clientY - rect.top) / rect.height;
-    emitterValue[0] = Math.min(grid - 1, Math.max(0, u * grid));
-    emitterValue[1] = Math.min(grid - 1, Math.max(0, (1 - v) * grid));
-    emitterValue[2] = Number(sliceInput.value);
-    writeEmitter();
+    const uv = pointerUv(event);
+    if (!uv) return;
+    // The first sample only places the brush. Motion after that is a real stroke.
+    if (!pointerSeen) {
+      prevU = uv.u;
+      prevV = uv.v;
+      pointerSeen = true;
+      placeBrush = true;
+    }
+    cursorU = uv.u;
+    cursorV = uv.v;
   });
+  // Drop the orbit gesture. Otherwise the next hover treats the whole drag as a fling.
+  const releasePointer = (event: PointerEvent) => {
+    if (event.button !== 0) return;
+    orbiting = false;
+    placeBrush = false;
+    const uv = pointerUv(event);
+    if (!uv) return;
+    cursorU = prevU = uv.u;
+    cursorV = prevV = uv.v;
+    pointerSeen = true;
+  };
+  canvas.addEventListener("pointerup", releasePointer);
+  canvas.addEventListener("pointercancel", releasePointer);
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
     distance = Math.min(8, Math.max(0.75, distance * Math.exp(event.deltaY * 0.001)));
@@ -371,6 +399,73 @@ try {
     device.queue.writeBuffer(cameraBuffer, 0, cameraValue);
   };
 
+  // Hit on the view plane through the origin. Matches present.wgsl: ray = forward + right * ndc.x + up * ndc.y.
+  const cursorOnPlane = (u: number, v: number) => {
+    const aspect = canvas.width / Math.max(canvas.height, 1);
+    const ndcX = (u * 2 - 1) * aspect;
+    const ndcY = 1 - 2 * v;
+    const rx = cameraValue[4];
+    const ry = cameraValue[5];
+    const rz = cameraValue[6];
+    const ux = cameraValue[8];
+    const uy = cameraValue[9];
+    const uz = cameraValue[10];
+    return {
+      x: (rx * ndcX + ux * ndcY) * distance,
+      y: (ry * ndcX + uy * ndcY) * distance,
+      z: (rz * ndcX + uz * ndcY) * distance,
+    };
+  };
+  const clipToCube = (point: { x: number; y: number; z: number }) => {
+    let scale = 1;
+    const ax = Math.abs(point.x);
+    const ay = Math.abs(point.y);
+    const az = Math.abs(point.z);
+    if (ax > 0.5) scale = Math.min(scale, 0.5 / ax);
+    if (ay > 0.5) scale = Math.min(scale, 0.5 / ay);
+    if (az > 0.5) scale = Math.min(scale, 0.5 / az);
+    return { x: point.x * scale, y: point.y * scale, z: point.z * scale };
+  };
+  const writeCursorEmitter = () => {
+    const grid = VELOCITY_RES;
+    if (orbiting || !pointerSeen) {
+      emitterValue[8] = 0;
+      emitterValue[9] = 0;
+      emitterValue[10] = 0;
+      writeEmitter();
+      return;
+    }
+    const moved = cursorU !== prevU || cursorV !== prevV;
+    if (!placeBrush && !moved) {
+      emitterValue[8] = 0;
+      emitterValue[9] = 0;
+      emitterValue[10] = 0;
+      writeEmitter();
+      return;
+    }
+    const curr = clipToCube(cursorOnPlane(cursorU, cursorV));
+    if (moved) {
+      const prev = clipToCube(cursorOnPlane(prevU, prevV));
+      // One sim step covers the brush travel, scaled so projection doesn't swallow the stroke.
+      const voxelsPerTime = (grid / DT) * INJECT_GAIN;
+      emitterValue[8] = (curr.x - prev.x) * voxelsPerTime;
+      emitterValue[9] = (curr.y - prev.y) * voxelsPerTime;
+      emitterValue[10] = (curr.z - prev.z) * voxelsPerTime;
+    } else {
+      emitterValue[8] = 0;
+      emitterValue[9] = 0;
+      emitterValue[10] = 0;
+    }
+    placeBrush = false;
+    const voxel = (world: number) => Math.min(grid, Math.max(0, (world + 0.5) * grid));
+    emitterValue[0] = voxel(curr.x);
+    emitterValue[1] = voxel(curr.y);
+    emitterValue[2] = voxel(curr.z);
+    prevU = cursorU;
+    prevV = cursorV;
+    writeEmitter();
+  };
+
   let last = performance.now();
   let sampleMs = 0;
   let sampleFrames = 0;
@@ -384,6 +479,9 @@ try {
       canvas.width = width;
       canvas.height = height;
     }
+
+    writeCamera();
+    writeCursorEmitter();
 
     const encoder = device.createCommandEncoder();
 
@@ -400,10 +498,12 @@ try {
 
     const confinement = Number(confineInput.value);
     const curl = Number(curlInput.value);
+    const buoyancy = Number(buoyancyInput.value);
     turbulenceValue[0] = confinement;
     turbulenceValue[1] = curl;
     turbulenceValue[2] = simTime;
     turbulenceValue[3] = DT;
+    turbulenceValue[4] = buoyancy;
     simTime += DT;
     device.queue.writeBuffer(turbulenceBuffer, 0, turbulenceValue);
 
@@ -418,7 +518,7 @@ try {
 
     // Sharpen the ring and wrinkle it at the voxel scale before the emitter
     // overwrites the source and the projection removes the extra divergence.
-    if (confinement > 0 || curl > 0) {
+    if (confinement > 0 || curl > 0 || buoyancy !== 0) {
       swap(velocity);
       if (confinement > 0) {
         dispatch(encoder, vorticity, [
@@ -446,6 +546,13 @@ try {
     ], velocitySize, 2);
 
     swap(scalars);
+    swap(velocity);
+
+    // Outflow after advection, forces, and the emitter, before divergence.
+    dispatch(encoder, boundary, [
+      velocity.read.createView(),
+      velocity.write.createView(),
+    ], velocitySize);
     swap(velocity);
 
     dispatch(encoder, divergence, [
@@ -493,7 +600,11 @@ try {
     ], velocitySize);
     swap(velocity);
 
-    writeCamera();
+    dispatch(encoder, boundary, [
+      velocity.read.createView(),
+      velocity.write.createView(),
+    ], velocitySize);
+    swap(velocity);
 
     const drawPass = encoder.beginComputePass();
     drawPass.setPipeline(present);

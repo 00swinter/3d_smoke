@@ -3,6 +3,11 @@ struct Turbulence {
   noise: f32,
   time: f32,
   dt: f32,
+  // Positive lifts smoke, negative drops it. Scaled by density, along +Y.
+  buoyancy: f32,
+  pad0: f32,
+  pad1: f32,
+  pad2: f32,
 }
 
 fn hash13(p: vec3<f32>) -> f32 {
@@ -146,30 +151,28 @@ fn confine(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 
   var vel = textureLoad(confine_velocity, c, 0).xyz;
-  let wall = id.x == 0u || id.y == 0u || id.z == 0u
-    || id.x + 1u == size_u.x || id.y + 1u == size_u.y || id.z + 1u == size_u.z;
-  if (!wall) {
-    // Density lives on the fine grid. Sample it in the same normalized space as the velocity cell.
-    let uvw = (vec3<f32>(c) + 0.5) / vec3<f32>(size);
-    let mask = smoothstep(0.04, 0.22, textureSampleLevel(density_in, density_sampler, uvw, 0.0).r);
-    var force = vec3<f32>(0.0);
-    if (turbulence.noise > 0.0) {
-      var kick = turbulence.noise * curl_noise(vec3<f32>(id), turbulence.time);
-      let kick_len = length(kick);
-      if (kick_len > 1.25) {
-        kick *= 1.25 / kick_len;
-      }
-      force += kick;
+  // Density lives on the fine grid. Sample it in the same normalized space as the velocity cell.
+  let uvw = (vec3<f32>(c) + 0.5) / vec3<f32>(size);
+  let density = textureSampleLevel(density_in, density_sampler, uvw, 0.0).r;
+  let mask = smoothstep(0.04, 0.22, density);
+  var force = vec3<f32>(0.0);
+  force.y += turbulence.buoyancy * density;
+  if (turbulence.noise > 0.0) {
+    var kick = turbulence.noise * curl_noise(vec3<f32>(id), turbulence.time);
+    let kick_len = length(kick);
+    if (kick_len > 1.25) {
+      kick *= 1.25 / kick_len;
     }
-    if (turbulence.confinement > 0.0) {
-      var spin = turbulence.confinement * confine_force(c, size);
-      let spin_len = length(spin);
-      if (spin_len > 4.0) {
-        spin *= 4.0 / spin_len;
-      }
-      force += spin;
-    }
-    vel += turbulence.dt * mask * force;
+    force += kick;
   }
+  if (turbulence.confinement > 0.0) {
+    var spin = turbulence.confinement * confine_force(c, size);
+    let spin_len = length(spin);
+    if (spin_len > 4.0) {
+      spin *= 4.0 / spin_len;
+    }
+    force += spin;
+  }
+  vel += turbulence.dt * mask * force;
   textureStore(velocity_out, c, vec4(vel, 0.0));
 }

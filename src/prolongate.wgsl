@@ -23,8 +23,13 @@ fn sample_tex(tex: texture_3d<f32>, pos: vec3<f32>) -> f32 {
   return mix(y0, y1, f.z);
 }
 
+fn is_open(coord: vec3<i32>, size: vec3<i32>) -> bool {
+  return coord.x == 0 || coord.z == 0 || coord.x + 1 == size.x || coord.y + 1 == size.y || coord.z + 1 == size.z;
+}
+
 // Pass C. Add the coarse correction onto the fine pressure.
 // Restriction averaged the 2x2x2 block centered at 2*id+0.5, so sample that center.
+// Open faces stay at Dirichlet p = 0; the correction must not lift them.
 @compute @workgroup_size(4, 4, 4)
 fn prolongate(@builtin(global_invocation_id) id: vec3<u32>) {
   let size = textureDimensions(fine_in);
@@ -33,6 +38,10 @@ fn prolongate(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 
   let coord = vec3<i32>(id);
+  if (is_open(coord, vec3<i32>(size))) {
+    textureStore(fine_out, coord, vec4(0.0));
+    return;
+  }
   let coarse_pos = (vec3<f32>(id) + 0.5) * 0.5 - 0.5;
   let corrected = textureLoad(fine_in, coord, 0).x + sample_tex(coarse_in, coarse_pos);
   textureStore(fine_out, coord, vec4(corrected));

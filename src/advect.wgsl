@@ -59,6 +59,12 @@ fn correct_scalars(src: texture_3d<f32>, hat: texture_3d<f32>, pos: vec3<f32>, v
   return select(corrected, predicted, overshoot);
 }
 
+// Backtrace outside the open faces is clean air. The floor (uvw.y < 0) is solid, so it stays clamped.
+fn departure_outside(pos: vec3<f32>, size: vec3<f32>) -> bool {
+  let uvw = (pos + 0.5) / size;
+  return uvw.x < 0.0 || uvw.x > 1.0 || uvw.z < 0.0 || uvw.z > 1.0 || uvw.y > 1.0;
+}
+
 // Velocity is stored in coarse voxels. Scale it into the scalar grid, sampling in normalized UVW so the hardware filter upsamples it.
 fn velocity_at_scalar(velocity_tex: texture_3d<f32>, velocity_sampler: sampler, scalar_size: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
   let uvw = (pos + 0.5) / scalar_size;
@@ -81,9 +87,14 @@ fn advect_scalar(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 
   let pos = vec3<f32>(id);
-  let vel = velocity_at_scalar(scalar_velocity, scalar_sampler, vec3<f32>(size), pos);
+  let size_f = vec3<f32>(size);
+  let vel = velocity_at_scalar(scalar_velocity, scalar_sampler, size_f, pos);
   let src = pos - DT * vel;
-  textureStore(scalar_hat, vec3<i32>(id), sample_tex(scalar_read, src));
+  var advected = vec4<f32>(0.0);
+  if (!departure_outside(src, size_f)) {
+    advected = sample_tex(scalar_read, src);
+  }
+  textureStore(scalar_hat, vec3<i32>(id), advected);
 }
 
 @group(0) @binding(4) var velocity_read: texture_3d<f32>;
@@ -111,7 +122,7 @@ fn advect_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(10) var mac_scalar_write: texture_storage_3d<rgba32float, write>;
 
 // Corrector. Scalars use MacCormack. Velocity was already written by advect_velocity.
-const DISSIPATION = 0.045; // Increase to fade smoke faster (e.g. 0.005 = slow, 0.03 = fast)
+const DISSIPATION = 0.095; // Increase to fade smoke faster (e.g. 0.005 = slow, 0.03 = fast)
 
 @compute @workgroup_size(4, 4, 4)
 fn maccormack(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -120,15 +131,13 @@ fn maccormack(@builtin(global_invocation_id) id: vec3<u32>) {
     return;
   }
 
-  // Two velocity voxels of margin, measured on this grid, so smoke still exits instead of pooling on the walls.
-  let margin = 2u * (size / textureDimensions(mac_velocity));
-  if (any(id < margin) || any(id + margin >= size)) {
+  let pos = vec3<f32>(id);
+  let size_f = vec3<f32>(size);
+  let vel = velocity_at_scalar(mac_velocity, mac_sampler, size_f, pos);
+  if (departure_outside(pos - DT * vel, size_f)) {
     textureStore(mac_scalar_write, vec3<i32>(id), vec4<f32>(0.0));
     return;
   }
-
-  let pos = vec3<f32>(id);
-  let vel = velocity_at_scalar(mac_velocity, mac_sampler, vec3<f32>(size), pos);
 
   var advected = correct_scalars(mac_scalar_read, mac_scalar_hat, pos, vel);
   advected.x *= exp(-DISSIPATION * DT);
