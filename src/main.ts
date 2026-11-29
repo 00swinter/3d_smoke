@@ -10,6 +10,7 @@ import prolongateShader from "./prolongate.wgsl?raw";
 import residualShader from "./residual.wgsl?raw";
 import restrictShader from "./restrict.wgsl?raw";
 import turbulenceShader from "./turbulence.wgsl?raw";
+import { createSparseDomain } from "./sparse";
 
 const SMOOTH_STEPS = 4;
 const COARSE_STEPS = 20;
@@ -326,6 +327,9 @@ try {
     }
     for (const texture of textures) texture.destroy();
   };
+
+  // Page table and brick pools. The dense solver does not read these yet.
+  await createSparseDomain(device);
 
   let fields = makeFields(128, 256);
   configureGrid(true);
