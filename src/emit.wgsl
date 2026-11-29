@@ -1,30 +1,12 @@
-struct Emitter {
-  center: vec3<f32>,
-  radius: f32,
-  vel_size: vec3<f32>,
-  // 1 while the left button is held and the cursor is moving.
-  painting: f32,
-  // Cursor velocity on the view plane, in velocity voxels per time unit.
-  inject: vec3<f32>,
-  // Peak density added this frame, before the Gaussian. 0 when the cursor is still.
-  dose: f32,
-  // Straight RGB of the brush. Stored premultiplied by density.
-  color: vec3<f32>,
-}
+// Appended to sparse.wgsl. Indirect over active bricks: injects brush & burst smoke and brush momentum.
 
-// Sigma as a fraction of the brush radius. The peak sits on the cursor and the
-// stamp is nearly gone at the radius, instead of a flat ball.
-const BRUSH_SIGMA = 0.36;
-const BRUSH_FLOOR = 0.02;
-// Fraction of the cursor velocity added on top of the flow. The rest of the
-// cell's velocity is left alone.
-const VELOCITY_PUSH = 5;
+const BRUSH_SIGMA: f32 = 0.38;
+const BRUSH_FLOOR: f32 = 0.015;
+const VELOCITY_PUSH: f32 = 1.35;
+const MAX_EMIT_SPEED: f32 = 14.0;
 
-// 1 at the cursor, falling off as a Gaussian, 0 outside the brush radius.
-fn brush_weight(id: vec3<u32>, size: vec3<f32>, center: vec3<f32>, radius: f32, vel_size: vec3<f32>) -> f32 {
-  let scale = size / vel_size;
-  let local = (vec3<f32>(id) - center * scale) / scale;
-  let dist = length(local);
+fn gaussian_sphere(vpos: vec3<f32>, center: vec3<f32>, radius: f32) -> f32 {
+  let dist = length(vpos - center);
   if (dist > radius) {
     return 0.0;
   }
@@ -32,51 +14,71 @@ fn brush_weight(id: vec3<u32>, size: vec3<f32>, center: vec3<f32>, radius: f32, 
   return exp(-0.5 * dist * dist / (sigma * sigma));
 }
 
-@group(0) @binding(0) var scalars_out: texture_storage_3d<rgba32float, write>;
-@group(0) @binding(1) var<uniform> emitter: Emitter;
-@group(0) @binding(2) var scalars_in: texture_3d<f32>;
+@group(0) @binding(0) var<storage, read> active_bricks: ActiveBricks;
+@group(0) @binding(1) var<storage, read> brick_coords: BrickCoords;
+@group(0) @binding(2) var<uniform> emitter: Emitter;
+@group(0) @binding(3) var scalars_in: texture_3d<f32>;
+@group(0) @binding(4) var scalars_out: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(5) var velocity_in: texture_3d<f32>;
+@group(0) @binding(6) var velocity_out: texture_storage_3d<rgba16float, write>;
 
-// Adds a Gaussian dose on top of the advected scalars. r = density, gba = density * color.
-@compute @workgroup_size(4, 4, 4)
-fn emit_scalar(@builtin(global_invocation_id) id: vec3<u32>) {
-  let size_u = textureDimensions(scalars_out);
-  if (any(id >= size_u)) {
-    return;
-  }
+// r = density, gba = premultiplied density * color.
+@compute @workgroup_size(8, 8, 8)
+fn emit_scalar(
+  @builtin(workgroup_id) workgroup_id: vec3<u32>,
+  @builtin(local_invocation_id) local_pos: vec3<u32>,
+) {
+  let brick_id = active_bricks.ids[workgroup_id.x];
+  let page = brick_coords.coord[brick_id].xyz;
+  let global_voxel = page * 8u + local_pos;
+  let vpos = vec3<f32>(global_voxel) + vec3<f32>(0.5);
+  let texel = vec3<i32>(interior_texel(brick_id, local_pos));
 
-  let coord = vec3<i32>(id);
-  let prev = textureLoad(scalars_in, coord, 0);
-  var next = prev;
+  var next = textureLoad(scalars_in, texel, 0);
+
   if (emitter.painting > 0.5 && emitter.dose > 0.0) {
-    let weight = brush_weight(id, vec3<f32>(size_u), emitter.center, emitter.radius, emitter.vel_size);
-    if (weight >= BRUSH_FLOOR) {
-      let added = weight * emitter.dose;
-      next = vec4(prev.r + added, prev.gba + emitter.color * added);
+    let w = gaussian_sphere(vpos, emitter.center, emitter.radius);
+    if (w >= BRUSH_FLOOR) {
+      let added = w * emitter.dose;
+      next = vec4<f32>(next.r + added, next.gba + emitter.color * added);
     }
   }
-  textureStore(scalars_out, coord, next);
+
+  if (emitter.burst_dose > 0.0) {
+    let bw = gaussian_sphere(vpos, emitter.burst_center, emitter.burst_radius);
+    if (bw >= BRUSH_FLOOR) {
+      let added = bw * emitter.burst_dose;
+      next = vec4<f32>(next.r + added, next.gba + emitter.burst_color * added);
+    }
+  }
+
+  textureStore(scalars_out, texel, min(next, vec4<f32>(16.0)));
 }
 
-@group(0) @binding(3) var velocity_out: texture_storage_3d<rgba32float, write>;
-@group(0) @binding(4) var<uniform> velocity_emitter: Emitter;
-@group(0) @binding(5) var velocity_in: texture_3d<f32>;
+@compute @workgroup_size(8, 8, 8)
+fn emit_velocity(
+  @builtin(workgroup_id) workgroup_id: vec3<u32>,
+  @builtin(local_invocation_id) local_pos: vec3<u32>,
+) {
+  let brick_id = active_bricks.ids[workgroup_id.x];
+  let page = brick_coords.coord[brick_id].xyz;
+  let global_voxel = page * 8u + local_pos;
+  let vpos = vec3<f32>(global_voxel) + vec3<f32>(0.5);
+  let texel = vec3<i32>(interior_texel(brick_id, local_pos));
 
-// Adds a push along the cursor motion. A still cursor leaves every cell alone.
-@compute @workgroup_size(4, 4, 4)
-fn emit_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
-  let size_u = textureDimensions(velocity_out);
-  if (any(id >= size_u)) {
-    return;
-  }
+  var vel = textureLoad(velocity_in, texel, 0).xyz;
 
-  let coord = vec3<i32>(id);
-  let prev = textureLoad(velocity_in, coord, 0);
-  var vel = prev.xyz;
-  if (velocity_emitter.painting > 0.5 && dot(velocity_emitter.inject, velocity_emitter.inject) > 0.0) {
-    let weight = brush_weight(id, vec3<f32>(size_u), velocity_emitter.center, velocity_emitter.radius, velocity_emitter.vel_size);
-    if (weight >= BRUSH_FLOOR) {
-      vel += velocity_emitter.inject * weight * VELOCITY_PUSH;
+  if (emitter.painting > 0.5 && dot(emitter.inject, emitter.inject) > 0.0) {
+    let w = gaussian_sphere(vpos, emitter.center, emitter.radius);
+    if (w >= BRUSH_FLOOR) {
+      vel += emitter.inject * w * VELOCITY_PUSH;
     }
   }
-  textureStore(velocity_out, coord, vec4(vel, 0.0));
+
+  let speed = length(vel);
+  if (speed > MAX_EMIT_SPEED) {
+    vel *= MAX_EMIT_SPEED / speed;
+  }
+
+  textureStore(velocity_out, texel, vec4<f32>(vel, 0.0));
 }

@@ -1,37 +1,41 @@
-@group(0) @binding(0) var velocity: texture_3d<f32>;
-@group(0) @binding(1) var divergence_out: texture_storage_3d<r32float, write>;
+// Appended to sparse.wgsl. Indirect central-difference divergence + thermal explosion expansion RHS.
 
-fn velocity_at(coord: vec3<i32>, size: vec3<i32>) -> vec3<f32> {
-  if (any(coord < vec3<i32>(0)) || any(coord >= size)) {
-    return vec3<f32>(0.0);
+@group(0) @binding(0) var<storage, read> active_bricks: ActiveBricks;
+@group(0) @binding(1) var<storage, read> brick_coords: BrickCoords;
+@group(0) @binding(2) var velocity_in: texture_3d<f32>;
+@group(0) @binding(3) var<uniform> emitter: Emitter;
+@group(0) @binding(4) var divergence_out: texture_storage_3d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 8)
+fn divergence(
+  @builtin(workgroup_id) workgroup_id: vec3<u32>,
+  @builtin(local_invocation_id) local_pos: vec3<u32>,
+) {
+  let brick_id = active_bricks.ids[workgroup_id.x];
+  let page = brick_coords.coord[brick_id].xyz;
+  let global_voxel = page * 8u + local_pos;
+  let texel = vec3<i32>(interior_texel(brick_id, local_pos));
+
+  let left = textureLoad(velocity_in, texel - vec3<i32>(1, 0, 0), 0).x;
+  let right = textureLoad(velocity_in, texel + vec3<i32>(1, 0, 0), 0).x;
+  let down = textureLoad(velocity_in, texel - vec3<i32>(0, 1, 0), 0).y;
+  let up = textureLoad(velocity_in, texel + vec3<i32>(0, 1, 0), 0).y;
+  let back = textureLoad(velocity_in, texel - vec3<i32>(0, 0, 1), 0).z;
+  let front = textureLoad(velocity_in, texel + vec3<i32>(0, 0, 1), 0).z;
+
+  var div = 0.5 * ((right - left) + (up - down) + (front - back));
+
+  // Active bursts inject positive outward expansion into the Poisson RHS (div -= expansionRate).
+  if (emitter.expansion_rate > 0.0) {
+    let vpos = vec3<f32>(global_voxel) + vec3<f32>(0.5);
+    let dist = length(vpos - emitter.burst_center);
+    if (dist <= emitter.burst_radius) {
+      let sigma = max(emitter.burst_radius * 0.42, 1e-3);
+      let gain = emitter.expansion_rate / max(emitter.burst_radius * 0.26, 1.0);
+      let expansion_rate = gain * exp(-0.5 * dist * dist / (sigma * sigma));
+      div -= expansion_rate;
+    }
   }
-  return textureLoad(velocity, coord, 0).xyz;
-}
 
-fn is_open(coord: vec3<i32>, size: vec3<i32>) -> bool {
-  return coord.x == 0 || coord.z == 0 || coord.x + 1 == size.x || coord.y + 1 == size.y || coord.z + 1 == size.z;
-}
-
-// Pass C. Central difference. Open faces are Dirichlet, so their RHS is zero.
-// The floor still sees a solid wall outside the grid.
-@compute @workgroup_size(4, 4, 4)
-fn divergence(@builtin(global_invocation_id) id: vec3<u32>) {
-  let size = vec3<i32>(textureDimensions(velocity));
-  let c = vec3<i32>(id);
-  if (any(c >= size)) {
-    return;
-  }
-  if (is_open(c, size)) {
-    textureStore(divergence_out, c, vec4(0.0));
-    return;
-  }
-
-  let left = velocity_at(c - vec3(1, 0, 0), size);
-  let right = velocity_at(c + vec3(1, 0, 0), size);
-  let down = velocity_at(c - vec3(0, 1, 0), size);
-  let up = velocity_at(c + vec3(0, 1, 0), size);
-  let back = velocity_at(c - vec3(0, 0, 1), size);
-  let front = velocity_at(c + vec3(0, 0, 1), size);
-  let div = 0.5 * ((right.x - left.x) + (up.y - down.y) + (front.z - back.z));
-  textureStore(divergence_out, c, vec4(div));
+  textureStore(divergence_out, texel, vec4<f32>(div, 0.0, 0.0, 0.0));
 }

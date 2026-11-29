@@ -1,48 +1,35 @@
-const DT = 0.5;
-// Per frame, so a fast blast slows into a rolling cloud.
-const VELOCITY_DRAG = 0.985;
+// Appended to sparse.wgsl. Indirect MacCormack scalar advection and semi-Lagrangian velocity advection.
 
-fn sample_tex(tex: texture_3d<f32>, pos: vec3<f32>) -> vec4<f32> {
-  let max_i = vec3<i32>(textureDimensions(tex)) - 1;
-  let p = clamp(pos, vec3<f32>(0.0), vec3<f32>(max_i));
-  let i0 = vec3<i32>(floor(p));
-  let f = fract(p);
-  let i1 = min(i0 + 1, max_i);
-
-  let c000 = textureLoad(tex, i0, 0);
-  let c100 = textureLoad(tex, vec3(i1.x, i0.y, i0.z), 0);
-  let c010 = textureLoad(tex, vec3(i0.x, i1.y, i0.z), 0);
-  let c110 = textureLoad(tex, vec3(i1.x, i1.y, i0.z), 0);
-  let c001 = textureLoad(tex, vec3(i0.x, i0.y, i1.z), 0);
-  let c101 = textureLoad(tex, vec3(i1.x, i0.y, i1.z), 0);
-  let c011 = textureLoad(tex, vec3(i0.x, i1.y, i1.z), 0);
-  let c111 = textureLoad(tex, i1, 0);
-
-  let y0 = mix(mix(c000, c100, f.x), mix(c010, c110, f.x), f.y);
-  let y1 = mix(mix(c001, c101, f.x), mix(c011, c111, f.x), f.y);
-  return mix(y0, y1, f.z);
-}
+const DT: f32 = 0.5;
+const VELOCITY_DRAG: f32 = 0.988;
+const DISSIPATION: f32 = 0.07;
+const MAX_ADVECT_SPEED: f32 = 14.0;
 
 struct Bounds4 {
   lo: vec4<f32>,
   hi: vec4<f32>,
 }
 
-// Range of the texels trilinear filtering actually blends at pos, per channel.
-fn sample_bounds4(tex: texture_3d<f32>, pos: vec3<f32>) -> Bounds4 {
-  let max_i = vec3<i32>(textureDimensions(tex)) - 1;
-  let p = clamp(pos, vec3<f32>(0.0), vec3<f32>(max_i));
-  let i0 = vec3<i32>(floor(p));
-  let i1 = select(i0, min(i0 + 1, max_i), fract(p) > vec3<f32>(0.0));
+// Backtrace outside the 5 open faces is clean ambient air. Floor (y < 0) is solid and clamped.
+fn departure_outside(vpos: vec3<f32>) -> bool {
+  return vpos.x < 0.0 || vpos.x > VIRTUAL_SIZE_F || vpos.z < 0.0 || vpos.z > VIRTUAL_SIZE_F || vpos.y > VIRTUAL_SIZE_F;
+}
 
-  let c000 = textureLoad(tex, i0, 0);
-  let c100 = textureLoad(tex, vec3(i1.x, i0.y, i0.z), 0);
-  let c010 = textureLoad(tex, vec3(i0.x, i1.y, i0.z), 0);
-  let c110 = textureLoad(tex, vec3(i1.x, i1.y, i0.z), 0);
-  let c001 = textureLoad(tex, vec3(i0.x, i0.y, i1.z), 0);
-  let c101 = textureLoad(tex, vec3(i1.x, i0.y, i1.z), 0);
-  let c011 = textureLoad(tex, vec3(i0.x, i1.y, i1.z), 0);
-  let c111 = textureLoad(tex, i1, 0);
+// Min/max of the 8 surrounding texels inside dep_brick's synchronized 10³ slot (0..9).
+fn sparse_bounds4(pool: texture_3d<f32>, dep_brick: u32, local_f: vec3<f32>) -> Bounds4 {
+  let slot_p = clamp(local_f + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(9.0));
+  let i0 = vec3<u32>(floor(slot_p));
+  let i1 = select(i0, min(i0 + vec3<u32>(1u), vec3<u32>(9u)), fract(slot_p) > vec3<f32>(0.0));
+  let base = pool_origin(dep_brick);
+
+  let c000 = textureLoad(pool, vec3<i32>(base + vec3<u32>(i0.x, i0.y, i0.z)), 0);
+  let c100 = textureLoad(pool, vec3<i32>(base + vec3<u32>(i1.x, i0.y, i0.z)), 0);
+  let c010 = textureLoad(pool, vec3<i32>(base + vec3<u32>(i0.x, i1.y, i0.z)), 0);
+  let c110 = textureLoad(pool, vec3<i32>(base + vec3<u32>(i1.x, i1.y, i0.z)), 0);
+  let c001 = textureLoad(pool, vec3<i32>(base + vec3<u32>(i0.x, i0.y, i1.z)), 0);
+  let c101 = textureLoad(pool, vec3<i32>(base + vec3<u32>(i1.x, i0.y, i1.z)), 0);
+  let c011 = textureLoad(pool, vec3<i32>(base + vec3<u32>(i0.x, i1.y, i1.z)), 0);
+  let c111 = textureLoad(pool, vec3<i32>(base + vec3<u32>(i1.x, i1.y, i1.z)), 0);
 
   return Bounds4(
     min(min(min(c000, c100), min(c010, c110)), min(min(c001, c101), min(c011, c111))),
@@ -50,100 +37,117 @@ fn sample_bounds4(tex: texture_3d<f32>, pos: vec3<f32>) -> Bounds4 {
   );
 }
 
-// MacCormack on density and premultiplied color. Overshoot on a channel falls back to that channel's semi-Lagrangian value.
-fn correct_scalars(src: texture_3d<f32>, hat: texture_3d<f32>, pos: vec3<f32>, vel: vec3<f32>) -> vec4<f32> {
-  let coord = vec3<i32>(pos);
-  let predicted = textureLoad(hat, coord, 0);
-  let backward = sample_tex(hat, pos + DT * vel);
-  let corrected = predicted + 0.5 * (textureLoad(src, coord, 0) - backward);
-  let bounds = sample_bounds4(src, pos - DT * vel);
-  let overshoot = (corrected < bounds.lo) | (corrected > bounds.hi);
-  return select(corrected, predicted, overshoot);
-}
+@group(0) @binding(0) var page_table: texture_3d<u32>;
+@group(0) @binding(1) var<storage, read> active_bricks: ActiveBricks;
+@group(0) @binding(2) var<storage, read> brick_coords: BrickCoords;
+@group(0) @binding(3) var linear_sampler: sampler;
+@group(0) @binding(4) var scalar_read: texture_3d<f32>;
+@group(0) @binding(5) var velocity_read: texture_3d<f32>;
+@group(0) @binding(6) var scalar_hat_write: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(7) var velocity_write: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(8) var scalar_hat_read: texture_3d<f32>;
+@group(0) @binding(9) var scalar_write: texture_storage_3d<rgba16float, write>;
 
-// Backtrace outside the open faces is clean air. The floor (uvw.y < 0) is solid, so it stays clamped.
-fn departure_outside(pos: vec3<f32>, size: vec3<f32>) -> bool {
-  let uvw = (pos + 0.5) / size;
-  return uvw.x < 0.0 || uvw.x > 1.0 || uvw.z < 0.0 || uvw.z > 1.0 || uvw.y > 1.0;
-}
+@compute @workgroup_size(8, 8, 8)
+fn advect_velocity(
+  @builtin(workgroup_id) workgroup_id: vec3<u32>,
+  @builtin(local_invocation_id) local_pos: vec3<u32>,
+) {
+  let brick_id = active_bricks.ids[workgroup_id.x];
+  let page = brick_coords.coord[brick_id].xyz;
+  let global_voxel = page * 8u + local_pos;
+  let texel = vec3<i32>(interior_texel(brick_id, local_pos));
+  let vpos = vec3<f32>(global_voxel) + vec3<f32>(0.5);
 
-// Velocity is stored in coarse voxels. Scale it into the scalar grid, sampling in normalized UVW so the hardware filter upsamples it.
-fn velocity_at_scalar(velocity_tex: texture_3d<f32>, velocity_sampler: sampler, scalar_size: vec3<f32>, pos: vec3<f32>) -> vec3<f32> {
-  let uvw = (pos + 0.5) / scalar_size;
-  let vel = textureSampleLevel(velocity_tex, velocity_sampler, uvw, 0.0).xyz;
-  let vel_size = vec3<f32>(textureDimensions(velocity_tex));
-  return vel * (scalar_size / vel_size);
-}
-
-@group(0) @binding(0) var scalar_read: texture_3d<f32>;
-@group(0) @binding(1) var scalar_velocity: texture_3d<f32>;
-@group(0) @binding(2) var scalar_sampler: sampler;
-@group(0) @binding(3) var scalar_hat: texture_storage_3d<rgba32float, write>;
-
-// Predictor for the scalar grid. hat(pos) = scalars(pos - dt * vel).
-@compute @workgroup_size(4, 4, 4)
-fn advect_scalar(@builtin(global_invocation_id) id: vec3<u32>) {
-  let size = textureDimensions(scalar_read);
-  if (any(id >= size)) {
-    return;
+  let vel = textureLoad(velocity_read, texel, 0).xyz;
+  let back_pos = vpos - DT * vel;
+  var advected = vec3<f32>(0.0);
+  if (!departure_outside(back_pos)) {
+    advected = sample_sparse_pool(velocity_read, linear_sampler, page_table, back_pos).xyz * VELOCITY_DRAG;
   }
+  let speed = length(advected);
+  if (speed > MAX_ADVECT_SPEED) {
+    advected *= MAX_ADVECT_SPEED / speed;
+  }
+  textureStore(velocity_write, texel, vec4<f32>(advected, 0.0));
+}
 
-  let pos = vec3<f32>(id);
-  let size_f = vec3<f32>(size);
-  let vel = velocity_at_scalar(scalar_velocity, scalar_sampler, size_f, pos);
-  let src = pos - DT * vel;
+// MacCormack predictor: hat(pos) = scalars(pos - dt * vel).
+@compute @workgroup_size(8, 8, 8)
+fn advect_scalar(
+  @builtin(workgroup_id) workgroup_id: vec3<u32>,
+  @builtin(local_invocation_id) local_pos: vec3<u32>,
+) {
+  let brick_id = active_bricks.ids[workgroup_id.x];
+  let page = brick_coords.coord[brick_id].xyz;
+  let global_voxel = page * 8u + local_pos;
+  let texel = vec3<i32>(interior_texel(brick_id, local_pos));
+  let vpos = vec3<f32>(global_voxel) + vec3<f32>(0.5);
+
+  let vel = textureLoad(velocity_read, texel, 0).xyz;
+  let back_pos = vpos - DT * vel;
   var advected = vec4<f32>(0.0);
-  if (!departure_outside(src, size_f)) {
-    advected = sample_tex(scalar_read, src);
+  if (!departure_outside(back_pos)) {
+    advected = sample_sparse_pool(scalar_read, linear_sampler, page_table, back_pos);
   }
-  textureStore(scalar_hat, vec3<i32>(id), advected);
+  textureStore(scalar_hat_write, texel, advected);
 }
 
-@group(0) @binding(4) var velocity_read: texture_3d<f32>;
-@group(0) @binding(5) var velocity_write: texture_storage_3d<rgba32float, write>;
+// MacCormack corrector with 8-texel min/max clamping and Semi-Lagrangian fallback
+// near domain boundaries, unallocated bricks, or newly allocated bricks.
+@compute @workgroup_size(8, 8, 8)
+fn maccormack(
+  @builtin(workgroup_id) workgroup_id: vec3<u32>,
+  @builtin(local_invocation_id) local_pos: vec3<u32>,
+) {
+  let brick_id = active_bricks.ids[workgroup_id.x];
+  let info = brick_coords.coord[brick_id];
+  let page = info.xyz;
+  let global_voxel = page * 8u + local_pos;
+  let texel = vec3<i32>(interior_texel(brick_id, local_pos));
+  let vpos = vec3<f32>(global_voxel) + vec3<f32>(0.5);
 
-// Predictor for the velocity grid. Velocity stays semi-Lagrangian, in its own voxels.
-@compute @workgroup_size(4, 4, 4)
-fn advect_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
-  let size = textureDimensions(velocity_read);
-  if (any(id >= size)) {
+  let vel = textureLoad(velocity_read, texel, 0).xyz;
+  let back_pos = vpos - DT * vel;
+  if (departure_outside(back_pos)) {
+    textureStore(scalar_write, texel, vec4<f32>(0.0));
     return;
   }
 
-  let pos = vec3<f32>(id);
-  let vel = sample_tex(velocity_read, pos).xyz;
-  let src = pos - DT * vel;
-  let advected = sample_tex(velocity_read, src).xyz * VELOCITY_DRAG;
-  textureStore(velocity_write, vec3<i32>(id), vec4(advected, 0.0));
-}
+  let predicted = textureLoad(scalar_hat_read, texel, 0);
+  let fwd_pos = vpos + DT * vel;
+  let near_boundary =
+    any(back_pos < vec3<f32>(1.5)) || any(back_pos > vec3<f32>(VIRTUAL_SIZE_F - 1.5)) ||
+    any(fwd_pos < vec3<f32>(1.5)) || any(fwd_pos > vec3<f32>(VIRTUAL_SIZE_F - 1.5));
 
-// Bindings start at 6 so this entry point can share the module with the predictors.
-@group(0) @binding(6) var mac_scalar_read: texture_3d<f32>;
-@group(0) @binding(7) var mac_velocity: texture_3d<f32>;
-@group(0) @binding(8) var mac_sampler: sampler;
-@group(0) @binding(9) var mac_scalar_hat: texture_3d<f32>;
-@group(0) @binding(10) var mac_scalar_write: texture_storage_3d<rgba32float, write>;
+  let dep_clamped = clamp(back_pos, vec3<f32>(0.0), vec3<f32>(511.9995));
+  let dep_page = vec3<i32>(floor(dep_clamped * 0.125));
+  let dep_brick = textureLoad(page_table, dep_page, 0).r;
 
-// Corrector. Scalars use MacCormack. Velocity was already written by advect_velocity.
-const DISSIPATION = 0.025; // Increase to fade smoke faster (e.g. 0.005 = slow, 0.03 = fast)
+  let fwd_clamped = clamp(fwd_pos, vec3<f32>(0.0), vec3<f32>(511.9995));
+  let fwd_page = vec3<i32>(floor(fwd_clamped * 0.125));
+  let fwd_brick = textureLoad(page_table, fwd_page, 0).r;
 
-@compute @workgroup_size(4, 4, 4)
-fn maccormack(@builtin(global_invocation_id) id: vec3<u32>) {
-  let size = textureDimensions(mac_scalar_read);
-  if (any(id >= size)) {
-    return;
+  var fallback = near_boundary ||
+    ((info.w & NEW_BRICK_FLAG) != 0u) ||
+    (dep_brick == EMPTY_BRICK) ||
+    (fwd_brick == EMPTY_BRICK);
+
+  if (!fallback) {
+    let dep_new = (brick_coords.coord[dep_brick].w & NEW_BRICK_FLAG) != 0u;
+    let fwd_new = (brick_coords.coord[fwd_brick].w & NEW_BRICK_FLAG) != 0u;
+    fallback = dep_new || fwd_new;
   }
 
-  let pos = vec3<f32>(id);
-  let size_f = vec3<f32>(size);
-  let vel = velocity_at_scalar(mac_velocity, mac_sampler, size_f, pos);
-  if (departure_outside(pos - DT * vel, size_f)) {
-    textureStore(mac_scalar_write, vec3<i32>(id), vec4<f32>(0.0));
-    return;
+  var advected = predicted;
+  if (!fallback) {
+    let backward = sample_sparse_pool(scalar_hat_read, linear_sampler, page_table, fwd_pos);
+    let corrected = predicted + 0.5 * (textureLoad(scalar_read, texel, 0) - backward);
+    let bounds = sparse_bounds4(scalar_read, dep_brick, dep_clamped - vec3<f32>(dep_page * 8));
+    let overshoot = (corrected < bounds.lo) | (corrected > bounds.hi);
+    advected = select(corrected, predicted, overshoot);
   }
 
-  var advected = correct_scalars(mac_scalar_read, mac_scalar_hat, pos, vel);
-  // Fade density and premultiplied color together so the hue stays put as the smoke thins.
-  advected *= exp(-DISSIPATION * DT);
-  textureStore(mac_scalar_write, vec3<i32>(id), advected);
+  advected = max(advected, vec4<f32>(0.0)) * exp(-DISSIPATION * DT);
+  textureStore(scalar_write, texel, advected);
 }

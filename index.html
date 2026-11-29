@@ -3,78 +3,76 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>3d_smoke</title>
+    <title>3d_smoke — Sparse 512³ WebGPU Fluid</title>
     <style>
       html, body { margin: 0; height: 100%; background: #000; color: #fff; }
       canvas { display: block; width: 100%; height: 100%; }
-      #stats, #mode, #radius-control, #confine-control, #curl-control, #buoyancy-control {
-        position: fixed; left: 8px; padding: 4px 6px;
+      #hud {
+        position: fixed; left: 8px; top: 8px; z-index: 1;
+        display: flex; flex-direction: column; gap: 6px; align-items: flex-start;
+        max-width: min(380px, calc(100vw - 16px));
+        pointer-events: none;
+      }
+      #stats, #mode, #radius-control, #confine-control, #curl-control, #buoyancy-control, #burst-control, #domain-info, #debug {
+        padding: 4px 6px;
         font: 12px/1.3 ui-monospace, monospace;
         background: rgb(0 0 0 / 45%);
       }
-      #stats { top: 8px; white-space: pre; pointer-events: none; }
-      #mode { top: 48px; pointer-events: none; }
-      #radius-control, #confine-control, #curl-control, #buoyancy-control { display: flex; gap: 8px; align-items: center; }
-      #radius-control { top: 72px; }
-      #confine-control { top: 108px; }
-      #curl-control { top: 144px; }
-      #buoyancy-control { top: 180px; }
-      #radius, #confine, #curl, #buoyancy { width: 140px; accent-color: #fff; }
-      #radius-label, #confine-label, #curl-label, #buoyancy-label { width: 5ch; text-align: right; font-variant-numeric: tabular-nums; }
-      #resolution {
-        position: fixed; left: 8px; top: 216px; max-width: 360px;
-        display: flex; flex-wrap: wrap; gap: 4px; align-items: center;
-        padding: 4px 6px; font: 12px/1.3 ui-monospace, monospace;
-        background: rgb(0 0 0 / 45%);
+      #stats { white-space: pre; }
+      #radius-control, #confine-control, #curl-control, #buoyancy-control, #burst-control, #domain-info, #debug { pointer-events: auto; }
+      #radius-control, #confine-control, #curl-control, #buoyancy-control, #burst-control { display: flex; gap: 8px; align-items: center; }
+      #radius, #confine, #curl, #buoyancy, #expansion { width: 130px; accent-color: #fff; }
+      #radius-label, #confine-label, #curl-label, #buoyancy-label, #expansion-label { width: 5ch; text-align: right; font-variant-numeric: tabular-nums; }
+      #burst-button {
+        font: inherit; color: #fff; background: transparent; cursor: pointer;
+        border: 1px solid rgb(255 255 255 / 45%); padding: 2px 8px;
       }
-      #resolution .res-name { margin-right: 2px; }
-      #resolution .res-break, #resolution-label { flex-basis: 100%; height: 0; }
-      #resolution-label { height: auto; }
-      #resolution button {
-        font: inherit; color: #fff; background: transparent;
-        border: 1px solid rgb(255 255 255 / 35%); padding: 2px 6px;
-      }
-      #resolution button.active { background: #fff; color: #000; }
-      #resolution-error { flex-basis: 100%; margin: 0; color: #f88; }
-      #resolution-error:empty { display: none; }
+      #burst-button:hover { background: rgb(255 255 255 / 15%); }
+      .debug-note { color: rgb(255 255 255 / 62%); }
+      #domain-info, #debug { display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
+      #debug label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+      #debug input { accent-color: #fff; margin: 0; }
     </style>
   </head>
   <body>
     <canvas></canvas>
-    <div id="stats"></div>
-    <div id="mode"></div>
-    <label id="radius-control">
-      radius
-      <input id="radius" type="range" min="1" step="1" />
-      <span id="radius-label"></span>
-    </label>
-    <label id="confine-control">
-      confine
-      <input id="confine" type="range" min="0" max="4" step="0.05" value="1.2" />
-      <span id="confine-label"></span>
-    </label>
-    <label id="curl-control">
-      curl
-      <input id="curl" type="range" min="0" max="3" step="0.05" value="1" />
-      <span id="curl-label"></span>
-    </label>
-    <label id="buoyancy-control">
-      buoyancy
-      <input id="buoyancy" type="range" min="-4" max="4" step="0.05" value="-1.2" />
-      <span id="buoyancy-label"></span>
-    </label>
-    <div id="resolution">
-      <span class="res-name">sim</span>
-      <button type="button" data-kind="sim" data-size="64">64</button>
-      <button type="button" data-kind="sim" data-size="128">128</button>
-      <button type="button" data-kind="sim" data-size="256">256</button>
-      <span class="res-break"></span>
-      <span class="res-name">visual</span>
-      <button type="button" data-kind="visual" data-size="64">64</button>
-      <button type="button" data-kind="visual" data-size="128">128</button>
-      <button type="button" data-kind="visual" data-size="256">256</button>
-      <span id="resolution-label"></span>
-      <p id="resolution-error"></p>
+    <div id="hud">
+      <div id="stats"></div>
+      <div id="mode"></div>
+      <label id="radius-control">
+        radius
+        <input id="radius" type="range" min="6" max="96" step="1" value="26" />
+        <span id="radius-label"></span>
+      </label>
+      <label id="confine-control">
+        confine
+        <input id="confine" type="range" min="0" max="4" step="0.05" value="1.4" />
+        <span id="confine-label"></span>
+      </label>
+      <label id="curl-control">
+        curl
+        <input id="curl" type="range" min="0" max="3" step="0.05" value="1.0" />
+        <span id="curl-label"></span>
+      </label>
+      <label id="buoyancy-control">
+        buoyancy
+        <input id="buoyancy" type="range" min="-4" max="4" step="0.05" value="1.2" />
+        <span id="buoyancy-label"></span>
+      </label>
+      <div id="burst-control">
+        <button id="burst-button" type="button">burst (space)</button>
+        <input id="expansion" type="range" min="0" max="4" step="0.1" value="1.8" />
+        <span id="expansion-label"></span>
+      </div>
+      <div id="domain-info">
+        <span id="domain-label">virtual 512³ · page 64³ · pool 4096 × 10³</span>
+        <span class="debug-note">Left-drag paints smoke. Right-click or Space triggers a radial thermal blast. Middle-drag orbits, wheel zooms.</span>
+      </div>
+      <div id="debug">
+        <span class="res-name">debug</span>
+        <label><input id="wire-bricks" type="checkbox" /> brick wireframe</label>
+        <label><input id="smoke-debug" type="checkbox" checked /> smoke</label>
+      </div>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

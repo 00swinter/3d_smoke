@@ -14,32 +14,52 @@ export const EMPTY_BRICK = 0xffffffff;
 export { sparseMapSource };
 
 export type PoolPair = {
-  a: GPUTexture;
-  b: GPUTexture;
+  read: GPUTexture;
+  write: GPUTexture;
 };
+
+export const swapPool = (pair: PoolPair) => {
+  const prev = pair.read;
+  pair.read = pair.write;
+  pair.write = prev;
+};
+
+export type ApronKind = "scalar" | "velocity" | "pressure";
 
 export type SparseDomain = {
   pageTable: GPUTexture;
   velocityPool: PoolPair;
   scalarsPool: PoolPair;
+  pressurePool: PoolPair;
+  scratchPool: GPUTexture;
   freeBricksBuffer: GPUBuffer;
   activeBricksBuffer: GPUBuffer;
+  activeBricksScratchBuffer: GPUBuffer;
   brickCoordBuffer: GPUBuffer;
+  pageClaimBuffer: GPUBuffer;
+  dilateMasksBuffer: GPUBuffer;
+  newBricksBuffer: GPUBuffer;
   indirectArgsBuffer: GPUBuffer;
+  prevIndirectArgsBuffer: GPUBuffer;
+  survivorIndirectArgsBuffer: GPUBuffer;
+  newBrickIndirectArgsBuffer: GPUBuffer;
 };
 
-// Module scope keeps the textures alive. Dropping the last JS reference destroys them.
 let domain: SparseDomain | undefined;
-let recordAprons: ((encoder: GPUCommandEncoder, pool: GPUTexture) => void) | undefined;
+let recordAprons: ((encoder: GPUCommandEncoder, pool: GPUTexture, kind: ApronKind) => void) | undefined;
 
 export const sparseDomain = (): SparseDomain => {
   if (!domain) throw new Error("Sparse domain is not allocated.");
   return domain;
 };
 
-export const dispatchUpdateAprons = (encoder: GPUCommandEncoder, pool: GPUTexture) => {
+export const dispatchUpdateAprons = (
+  encoder: GPUCommandEncoder,
+  pool: GPUTexture,
+  kind: ApronKind = "scalar",
+) => {
   if (!recordAprons) throw new Error("Apron pass is not ready.");
-  recordAprons(encoder, pool);
+  recordAprons(encoder, pool, kind);
 };
 
 export const createSparseDomain = async (device: GPUDevice): Promise<SparseDomain> => {
@@ -81,36 +101,68 @@ export const createSparseDomain = async (device: GPUDevice): Promise<SparseDomai
     throw new Error(errors.map((message) => `sparse map: ${message.lineNum}:${message.linePos} ${message.message}`).join("\n"));
   }
 
-  // Header word is free_count. The stack underneath is every brick id, so the pool starts fully free.
+  // 4-word header (free_count, available, claim_index, pad0) + 4096 brick ids.
   const freeBricksBuffer = device.createBuffer({
     label: "freeBricksBuffer",
-    size: Uint32Array.BYTES_PER_ELEMENT * (1 + BRICK_CAPACITY),
+    size: Uint32Array.BYTES_PER_ELEMENT * (4 + BRICK_CAPACITY),
     usage: GPUBufferUsage.STORAGE,
     mappedAtCreation: true,
   });
   const freeData = new Uint32Array(freeBricksBuffer.getMappedRange());
   freeData[0] = BRICK_CAPACITY;
-  for (let id = 0; id < BRICK_CAPACITY; id++) freeData[id + 1] = id;
+  freeData[1] = BRICK_CAPACITY;
+  freeData[2] = 0;
+  freeData[3] = 0;
+  for (let id = 0; id < BRICK_CAPACITY; id++) freeData[id + 4] = id;
   freeBricksBuffer.unmap();
 
-  // Zeroed by the implementation. Nothing is active, and no page coordinate is live.
   const activeBricksBuffer = device.createBuffer({
     label: "activeBricksBuffer",
     size: Uint32Array.BYTES_PER_ELEMENT * BRICK_CAPACITY,
-    usage: GPUBufferUsage.STORAGE,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  const activeBricksScratchBuffer = device.createBuffer({
+    label: "activeBricksScratchBuffer",
+    size: Uint32Array.BYTES_PER_ELEMENT * BRICK_CAPACITY,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
   });
   const brickCoordBuffer = device.createBuffer({
     label: "brickCoordBuffer",
     size: 16 * BRICK_CAPACITY,
     usage: GPUBufferUsage.STORAGE,
   });
-  const indirectArgsBuffer = device.createBuffer({
-    label: "indirectArgsBuffer",
-    size: 12,
-    usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  const pageClaimBuffer = device.createBuffer({
+    label: "pageClaimBuffer",
+    size: Uint32Array.BYTES_PER_ELEMENT * PAGE_RESOLUTION ** 3,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
   });
+  const dilateMasksBuffer = device.createBuffer({
+    label: "dilateMasksBuffer",
+    size: Uint32Array.BYTES_PER_ELEMENT * BRICK_CAPACITY,
+    usage: GPUBufferUsage.STORAGE,
+  });
+  const newBricksBuffer = device.createBuffer({
+    label: "newBricksBuffer",
+    size: Uint32Array.BYTES_PER_ELEMENT * (4 + BRICK_CAPACITY),
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+  });
+  device.queue.writeBuffer(newBricksBuffer, 0, new Uint32Array([0, 1, 1, 0]));
+
+  const makeIndirectBuffer = (label: string) => {
+    const buf = device.createBuffer({
+      label,
+      size: 12,
+      usage: GPUBufferUsage.INDIRECT | GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    device.queue.writeBuffer(buf, 0, new Uint32Array([0, 1, 1]));
+    return buf;
+  };
+
   device.pushErrorScope("validation");
-  device.queue.writeBuffer(indirectArgsBuffer, 0, new Uint32Array([0, 1, 1]));
+  const indirectArgsBuffer = makeIndirectBuffer("indirectArgsBuffer");
+  const prevIndirectArgsBuffer = makeIndirectBuffer("prevIndirectArgsBuffer");
+  const survivorIndirectArgsBuffer = makeIndirectBuffer("survivorIndirectArgsBuffer");
+  const newBrickIndirectArgsBuffer = makeIndirectBuffer("newBrickIndirectArgsBuffer");
   const indirectError = await device.popErrorScope();
   if (indirectError) throw new Error(`Indirect args init failed: ${indirectError.message}`);
 
@@ -123,22 +175,37 @@ export const createSparseDomain = async (device: GPUDevice): Promise<SparseDomai
   if (apronErrors.length > 0) {
     throw new Error(apronErrors.map((message) => `update_aprons: ${message.lineNum}:${message.linePos} ${message.message}`).join("\n"));
   }
+
   device.pushErrorScope("validation");
-  const apronPipeline = device.createComputePipeline({
-    label: "update_aprons",
-    layout: "auto",
-    compute: { module: apronModule, entryPoint: "update_aprons" },
-  });
+  const apronPipelines: Record<ApronKind, GPUComputePipeline> = {
+    scalar: device.createComputePipeline({
+      label: "update_aprons_scalar",
+      layout: "auto",
+      compute: { module: apronModule, entryPoint: "update_aprons_scalar" },
+    }),
+    velocity: device.createComputePipeline({
+      label: "update_aprons_velocity",
+      layout: "auto",
+      compute: { module: apronModule, entryPoint: "update_aprons_velocity" },
+    }),
+    pressure: device.createComputePipeline({
+      label: "update_aprons_pressure",
+      layout: "auto",
+      compute: { module: apronModule, entryPoint: "update_aprons_pressure" },
+    }),
+  };
   const pipelineError = await device.popErrorScope();
   if (pipelineError) throw new Error(`updateAprons pipeline failed: ${pipelineError.message}`);
 
-  const record = (encoder: GPUCommandEncoder, pool: GPUTexture) => {
+  const pageTableView = pageTable.createView();
+  const record = (encoder: GPUCommandEncoder, pool: GPUTexture, kind: ApronKind) => {
+    const pipeline = apronPipelines[kind];
     const pass = encoder.beginComputePass();
-    pass.setPipeline(apronPipeline);
+    pass.setPipeline(pipeline);
     pass.setBindGroup(0, device.createBindGroup({
-      layout: apronPipeline.getBindGroupLayout(0),
+      layout: pipeline.getBindGroupLayout(0),
       entries: [
-        { binding: 0, resource: pageTable.createView() },
+        { binding: 0, resource: pageTableView },
         { binding: 1, resource: { buffer: activeBricksBuffer } },
         { binding: 2, resource: { buffer: brickCoordBuffer } },
         { binding: 3, resource: pool.createView() },
@@ -150,17 +217,28 @@ export const createSparseDomain = async (device: GPUDevice): Promise<SparseDomai
 
   const created: SparseDomain = {
     pageTable,
-    velocityPool: { a: makePool("VelocityPool A"), b: makePool("VelocityPool B") },
-    scalarsPool: { a: makePool("ScalarsPool A"), b: makePool("ScalarsPool B") },
+    velocityPool: { read: makePool("VelocityPool A"), write: makePool("VelocityPool B") },
+    scalarsPool: { read: makePool("ScalarsPool A"), write: makePool("ScalarsPool B") },
+    pressurePool: { read: makePool("PressurePool A"), write: makePool("PressurePool B") },
+    scratchPool: makePool("ScratchPool"),
     freeBricksBuffer,
     activeBricksBuffer,
+    activeBricksScratchBuffer,
     brickCoordBuffer,
+    pageClaimBuffer,
+    dilateMasksBuffer,
+    newBricksBuffer,
     indirectArgsBuffer,
+    prevIndirectArgsBuffer,
+    survivorIndirectArgsBuffer,
+    newBrickIndirectArgsBuffer,
   };
-  // activeCount is 0, so this only checks that the indirect apron dispatch is valid.
+
   device.pushErrorScope("validation");
   const encoder = device.createCommandEncoder();
-  record(encoder, created.scalarsPool.a);
+  record(encoder, created.scalarsPool.read, "scalar");
+  record(encoder, created.velocityPool.read, "velocity");
+  record(encoder, created.pressurePool.read, "pressure");
   device.queue.submit([encoder.finish()]);
   const dispatchError = await device.popErrorScope();
   if (dispatchError) throw new Error(`updateAprons dispatch failed: ${dispatchError.message}`);
