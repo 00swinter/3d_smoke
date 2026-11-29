@@ -1,3 +1,4 @@
+import apronShader from "./apron.wgsl?raw";
 import sparseMapSource from "./sparse.wgsl?raw";
 
 // Keep these in step with the literals in sparse.wgsl.
@@ -29,10 +30,16 @@ export type SparseDomain = {
 
 // Module scope keeps the textures alive. Dropping the last JS reference destroys them.
 let domain: SparseDomain | undefined;
+let recordAprons: ((encoder: GPUCommandEncoder, pool: GPUTexture) => void) | undefined;
 
 export const sparseDomain = (): SparseDomain => {
   if (!domain) throw new Error("Sparse domain is not allocated.");
   return domain;
+};
+
+export const dispatchUpdateAprons = (encoder: GPUCommandEncoder, pool: GPUTexture) => {
+  if (!recordAprons) throw new Error("Apron pass is not ready.");
+  recordAprons(encoder, pool);
 };
 
 export const createSparseDomain = async (device: GPUDevice): Promise<SparseDomain> => {
@@ -107,7 +114,41 @@ export const createSparseDomain = async (device: GPUDevice): Promise<SparseDomai
   const indirectError = await device.popErrorScope();
   if (indirectError) throw new Error(`Indirect args init failed: ${indirectError.message}`);
 
-  domain = {
+  const apronModule = device.createShaderModule({
+    label: "update_aprons",
+    code: `${sparseMapSource}\n${apronShader}`,
+  });
+  const apronInfo = await apronModule.getCompilationInfo();
+  const apronErrors = apronInfo.messages.filter((message) => message.type === "error");
+  if (apronErrors.length > 0) {
+    throw new Error(apronErrors.map((message) => `update_aprons: ${message.lineNum}:${message.linePos} ${message.message}`).join("\n"));
+  }
+  device.pushErrorScope("validation");
+  const apronPipeline = device.createComputePipeline({
+    label: "update_aprons",
+    layout: "auto",
+    compute: { module: apronModule, entryPoint: "update_aprons" },
+  });
+  const pipelineError = await device.popErrorScope();
+  if (pipelineError) throw new Error(`updateAprons pipeline failed: ${pipelineError.message}`);
+
+  const record = (encoder: GPUCommandEncoder, pool: GPUTexture) => {
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(apronPipeline);
+    pass.setBindGroup(0, device.createBindGroup({
+      layout: apronPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: pageTable.createView() },
+        { binding: 1, resource: { buffer: activeBricksBuffer } },
+        { binding: 2, resource: { buffer: brickCoordBuffer } },
+        { binding: 3, resource: pool.createView() },
+      ],
+    }));
+    pass.dispatchWorkgroupsIndirect(indirectArgsBuffer, 0);
+    pass.end();
+  };
+
+  const created: SparseDomain = {
     pageTable,
     velocityPool: { a: makePool("VelocityPool A"), b: makePool("VelocityPool B") },
     scalarsPool: { a: makePool("ScalarsPool A"), b: makePool("ScalarsPool B") },
@@ -116,5 +157,15 @@ export const createSparseDomain = async (device: GPUDevice): Promise<SparseDomai
     brickCoordBuffer,
     indirectArgsBuffer,
   };
+  // activeCount is 0, so this only checks that the indirect apron dispatch is valid.
+  device.pushErrorScope("validation");
+  const encoder = device.createCommandEncoder();
+  record(encoder, created.scalarsPool.a);
+  device.queue.submit([encoder.finish()]);
+  const dispatchError = await device.popErrorScope();
+  if (dispatchError) throw new Error(`updateAprons dispatch failed: ${dispatchError.message}`);
+
+  recordAprons = record;
+  domain = created;
   return domain;
 };

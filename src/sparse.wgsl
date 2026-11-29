@@ -1,6 +1,7 @@
 // 512³ virtual grid, 64³ pages of 8³ cores. The pool is 16³ slots (4096 bricks).
 // Each slot is a 10³ block: texel 0 and texel 9 are the apron, 1..8 are the core.
 const EMPTY_BRICK: u32 = 0xFFFFFFFFu;
+const PAGE_RESOLUTION: i32 = 64;
 
 fn brick_slot(brick_id: u32) -> vec3<u32> {
   return vec3<u32>(brick_id % 16u, (brick_id / 16u) % 16u, brick_id / 256u);

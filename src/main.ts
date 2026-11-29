@@ -80,8 +80,19 @@ try {
   if (!adapter.features.has("float32-filterable")) {
     throw new Error("float32-filterable is not available.");
   }
+  // Aprons are a 10³ workgroup and read the same rgba16float pool they write.
+  if (adapter.limits.maxComputeInvocationsPerWorkgroup < 1000) {
+    throw new Error(`This GPU allows ${adapter.limits.maxComputeInvocationsPerWorkgroup} invocations per workgroup. The apron pass needs 1000.`);
+  }
+  if (!adapter.features.has("texture-formats-tier2")) {
+    throw new Error("texture-formats-tier2 is not available.");
+  }
   const device = await adapter.requestDevice({
-    requiredFeatures: ["float32-filterable"],
+    // The DOM feature union stops at tier1. The adapter check above is the real gate.
+    requiredFeatures: ["float32-filterable", "texture-formats-tier2"] as GPUFeatureName[],
+    requiredLimits: {
+      maxComputeInvocationsPerWorkgroup: 1000,
+    },
   });
   if (!device) throw new Error("WebGPU is not available.");
   device.addEventListener("uncapturederror", (event) => console.error(event.error));
@@ -328,7 +339,7 @@ try {
     for (const texture of textures) texture.destroy();
   };
 
-  // Page table and brick pools. The dense solver does not read these yet.
+  // Page table, brick pools, and the apron pass. The dense solver does not read these yet.
   await createSparseDomain(device);
 
   let fields = makeFields(128, 256);
