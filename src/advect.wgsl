@@ -1,4 +1,6 @@
 const DT = 0.5;
+// Per frame, so a fast blast slows into a rolling cloud.
+const VELOCITY_DRAG = 0.985;
 
 fn sample_tex(tex: texture_3d<f32>, pos: vec3<f32>) -> vec4<f32> {
   let max_i = vec3<i32>(textureDimensions(tex)) - 1;
@@ -111,7 +113,8 @@ fn advect_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
   let pos = vec3<f32>(id);
   let vel = sample_tex(velocity_read, pos).xyz;
   let src = pos - DT * vel;
-  textureStore(velocity_write, vec3<i32>(id), sample_tex(velocity_read, src));
+  let advected = sample_tex(velocity_read, src).xyz * VELOCITY_DRAG;
+  textureStore(velocity_write, vec3<i32>(id), vec4(advected, 0.0));
 }
 
 // Bindings start at 6 so this entry point can share the module with the predictors.

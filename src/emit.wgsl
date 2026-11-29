@@ -2,9 +2,17 @@ struct Emitter {
   center: vec3<f32>,
   radius: f32,
   vel_size: vec3<f32>,
+  // 1 during the pulse window.
+  burst: f32,
   // Cursor velocity on the view plane, in velocity voxels per time unit.
   inject: vec3<f32>,
+  // Radial blast speed in velocity voxels per time unit.
+  burst_strength: f32,
 }
+
+const BURST_DENSITY = 3.0;
+const BURST_TEMPERATURE = 1.0;
+const BURST_LIFT = 2.0;
 
 // center and radius are in velocity voxels. Scale them onto whichever grid this dispatch writes.
 fn outside_emitter(id: vec3<u32>, size: vec3<f32>, center: vec3<f32>, radius: f32, vel_size: vec3<f32>) -> bool {
@@ -28,6 +36,10 @@ fn emit_scalar(@builtin(global_invocation_id) id: vec3<u32>) {
     return;
   }
 
+  if (emitter.burst > 0.5) {
+    textureStore(scalars_out, vec3<i32>(id), vec4(BURST_DENSITY, BURST_TEMPERATURE, 0.0, 0.0));
+    return;
+  }
   textureStore(scalars_out, vec3<i32>(id), vec4(1.0, 0.0, 0.0, 0.0));
 }
 
@@ -42,12 +54,22 @@ fn emit_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
   if (any(id >= size_u)) {
     return;
   }
-  if (dot(velocity_emitter.inject, velocity_emitter.inject) == 0.0) {
+  let bursting = velocity_emitter.burst > 0.5;
+  if (!bursting && dot(velocity_emitter.inject, velocity_emitter.inject) == 0.0) {
     return;
   }
   if (outside_emitter(id, vec3<f32>(size_u), velocity_emitter.center, velocity_emitter.radius, velocity_emitter.vel_size)) {
     return;
   }
 
-  textureStore(velocity_out, vec3<i32>(id), vec4(velocity_emitter.inject, 0.0));
+  var vel = velocity_emitter.inject;
+  if (bursting) {
+    let offset = vec3<f32>(id) - velocity_emitter.center;
+    let len = length(offset);
+    vel = vec3<f32>(0.0, BURST_LIFT, 0.0);
+    if (len > 1e-3) {
+      vel += (offset / len) * velocity_emitter.burst_strength;
+    }
+  }
+  textureStore(velocity_out, vec3<i32>(id), vec4(vel, 0.0));
 }

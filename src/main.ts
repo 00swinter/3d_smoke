@@ -11,12 +11,14 @@ import residualShader from "./residual.wgsl?raw";
 import restrictShader from "./restrict.wgsl?raw";
 import turbulenceShader from "./turbulence.wgsl?raw";
 
-const VELOCITY_RES = 128;
-const SCALAR_RES = 256;
 const SMOOTH_STEPS = 4;
 const COARSE_STEPS = 20;
 // Matches DT in advect.wgsl. Forces and the noise clock advance by one fluid step per frame.
 const DT = 0.5;
+// Looping pulse. The window is wall-clock seconds. Radius is velocity voxels.
+const BURST_WINDOW = 0.15;
+const BURST_PERIOD = 2.4;
+const BURST_STRENGTH = 12;
 // Cursor stamps this many times its speed on the view plane. Above 1 throws past the brush.
 const INJECT_GAIN = 2;
 
@@ -31,9 +33,11 @@ const curlLabel = document.querySelector("#curl-label");
 const buoyancyInput = document.querySelector<HTMLInputElement>("#buoyancy");
 const buoyancyLabel = document.querySelector("#buoyancy-label");
 const modeLabel = document.querySelector("#mode");
+const resolutionRoot = document.querySelector("#resolution");
 const resolutionLabel = document.querySelector("#resolution-label");
-if (!canvas || !stats || !radiusInput || !radiusLabel || !confineInput || !confineLabel || !curlInput || !curlLabel || !buoyancyInput || !buoyancyLabel || !modeLabel || !resolutionLabel) {
-  throw new Error("Missing canvas, #stats, #radius, #confine, #curl, #buoyancy, #mode, or #resolution-label.");
+const resolutionError = document.querySelector("#resolution-error");
+if (!canvas || !stats || !radiusInput || !radiusLabel || !confineInput || !confineLabel || !curlInput || !curlLabel || !buoyancyInput || !buoyancyLabel || !modeLabel || !resolutionRoot || !resolutionLabel || !resolutionError) {
+  throw new Error("Missing canvas, #stats, #radius, #confine, #curl, #buoyancy, #mode, or #resolution.");
 }
 
 const MODE_NAMES = ["density", "velocity", "pressure"];
@@ -145,7 +149,7 @@ try {
   const confine = await shader(turbulenceShader, "confine");
   const present = await shader(presentShader, "present");
 
-  const makeFields = (): Fields => {
+  const makeFields = (velocitySize: number, scalarSize: number): Fields => {
     const usage = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
     const makePair = (label: string, format: GPUTextureFormat, size: number): GridPair => ({
       read: device.createTexture({
@@ -170,8 +174,6 @@ try {
       format: "r32float",
       usage,
     });
-    const velocitySize = VELOCITY_RES;
-    const scalarSize = SCALAR_RES;
     // rgba32float scalars: r density, g temperature, b fuel.
     const created: Fields = {
       velocitySize,
@@ -239,6 +241,12 @@ try {
   // confinement, noise, time, dt, buoyancy, then three pads so the uniform stays 32 bytes.
   const turbulenceValue = new Float32Array(8);
   let simTime = 0;
+  let burstClock = 0;
+  window.addEventListener("keydown", (event) => {
+    if (event.key !== " ") return;
+    event.preventDefault();
+    burstClock = 0;
+  });
   const showTune = (input: HTMLInputElement, label: Element) => {
     label.textContent = Number(input.value).toFixed(2);
   };
@@ -260,29 +268,91 @@ try {
   const writeEmitter = () => {
     device.queue.writeBuffer(emitterBuffer, 0, emitterValue);
   };
-  const configureGrid = () => {
-    const grid = VELOCITY_RES;
+  const configureGrid = (placeCenter = false) => {
+    const grid = fields.velocitySize;
     const radiusMax = Math.max(1, grid >> 1);
     const radius = Math.min(radiusMax, Math.max(1, Math.round(radiusFraction * grid)));
     radiusInput.max = String(radiusMax);
     radiusInput.value = String(radius);
     radiusLabel.textContent = radiusInput.value;
-    emitterValue[0] = grid / 2;
-    emitterValue[1] = grid / 2;
-    emitterValue[2] = grid / 2;
+    if (placeCenter) {
+      emitterValue[0] = grid / 2;
+      emitterValue[1] = grid / 2;
+      emitterValue[2] = grid / 2;
+    }
     emitterValue[3] = radius;
     emitterValue[4] = grid;
     emitterValue[5] = grid;
     emitterValue[6] = grid;
     writeEmitter();
-    resolutionLabel.textContent = `vel ${VELOCITY_RES} · scalar ${SCALAR_RES}`;
+    resolutionLabel.textContent = `sim ${fields.velocitySize} · visual ${fields.scalarSize}`;
+    for (const button of resolutionRoot.querySelectorAll("button")) {
+      const size = Number(button.dataset.size);
+      const selected = button.dataset.kind === "sim" ? size === fields.velocitySize : size === fields.scalarSize;
+      button.classList.toggle("active", selected);
+    }
   };
 
-  const fields = makeFields();
-  configureGrid();
+  const destroyFields = (set: Fields) => {
+    const textures = [
+      set.scalars.read, set.scalars.write,
+      set.velocity.read, set.velocity.write,
+      set.pressure.read, set.pressure.write,
+      set.divergenceGrid, set.scalarHat, set.velocityHat,
+    ];
+    for (const level of set.coarse) {
+      textures.push(level.pressure.read, level.pressure.write, level.rhs);
+    }
+    for (const texture of textures) texture.destroy();
+  };
+
+  let fields = makeFields(128, 256);
+  configureGrid(true);
+  let retired = Promise.resolve();
+  const retireFields = (old: Fields) => {
+    retired = retired.then(async () => {
+      await device.queue.onSubmittedWorkDone();
+      destroyFields(old);
+    });
+  };
+  const selectGrid = (velocitySize: number, scalarSize: number) => {
+    if (velocitySize === fields.velocitySize && scalarSize === fields.scalarSize) return;
+    resolutionError.textContent = "";
+    const limit = device.limits.maxTextureDimension3D;
+    if (velocitySize > limit || scalarSize > limit) {
+      resolutionError.textContent = `This GPU allows 3D textures up to ${limit}.`;
+      return;
+    }
+    let created: Fields;
+    try {
+      created = makeFields(velocitySize, scalarSize);
+    } catch (error) {
+      console.error(error);
+      resolutionError.textContent = `Could not allocate sim ${velocitySize} · visual ${scalarSize}.`;
+      return;
+    }
+    const previous = fields;
+    const scale = velocitySize / previous.velocitySize;
+    emitterValue[0] *= scale;
+    emitterValue[1] *= scale;
+    emitterValue[2] *= scale;
+    fields = created;
+    configureGrid();
+    retireFields(previous);
+  };
+  resolutionRoot.addEventListener("click", (event) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const button = target.closest("button");
+    if (!button) return;
+    const size = Number(button.dataset.size);
+    if (!Number.isFinite(size)) return;
+    if (button.dataset.kind === "sim") selectGrid(size, fields.scalarSize);
+    if (button.dataset.kind === "visual") selectGrid(fields.velocitySize, size);
+  });
   radiusInput.addEventListener("input", () => {
     const radius = Number(radiusInput.value);
-    radiusFraction = radius / VELOCITY_RES;
+    radiusFraction = radius / fields.velocitySize;
     radiusLabel.textContent = radiusInput.value;
     emitterValue[3] = radius;
     writeEmitter();
@@ -427,7 +497,7 @@ try {
     return { x: point.x * scale, y: point.y * scale, z: point.z * scale };
   };
   const writeCursorEmitter = () => {
-    const grid = VELOCITY_RES;
+    const grid = fields.velocitySize;
     if (orbiting || !pointerSeen) {
       emitterValue[8] = 0;
       emitterValue[9] = 0;
@@ -482,6 +552,14 @@ try {
 
     writeCamera();
     writeCursorEmitter();
+    const wallDt = Math.min(0.05, (performance.now() - last) / 1000);
+    burstClock += wallDt;
+    const bursting = burstClock % BURST_PERIOD < BURST_WINDOW;
+    const burstRadius = Math.max(2, Math.round(velocitySize * 5 / 128));
+    emitterValue[3] = bursting ? burstRadius : Number(radiusInput.value);
+    emitterValue[7] = bursting ? 1 : 0;
+    emitterValue[11] = BURST_STRENGTH;
+    writeEmitter();
 
     const encoder = device.createCommandEncoder();
 

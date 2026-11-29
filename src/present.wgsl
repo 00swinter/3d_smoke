@@ -1,5 +1,4 @@
-// One step per scalar voxel. SCALAR_RES in main.ts is 256, and the cube diagonal is ~443 steps.
-const STEP_SIZE = 1.0 / 256.0;
+// One step per visual voxel. 448 covers the diagonal of a 256³ volume.
 const SIGMA = 16.0;
 const MAX_STEPS = 448;
 const SHADOW_STEPS = 8;
@@ -76,7 +75,8 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 
   // Grid index 0 is the bottom, so world Y maps straight into the texture.
-  var t = t_near + STEP_SIZE * interleaved_gradient(vec2<f32>(id.xy));
+  let step_size = 1.0 / f32(textureDimensions(density_in).x);
+  var t = t_near + step_size * interleaved_gradient(vec2<f32>(id.xy));
   var transmittance = 1.0;
   var accum = vec3(0.0);
   for (var step = 0; step < MAX_STEPS; step++) {
@@ -86,13 +86,13 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
     let world = camera.pos + ray_dir * t;
     let uvw = world + vec3(0.5);
     let density = textureSampleLevel(density_in, linear_sampler, uvw, 0.0).r;
-    let step_transmittance = exp(-density * SIGMA * STEP_SIZE);
+    let step_transmittance = exp(-density * SIGMA * step_size);
     if (density > 0.001) {
       let scattering = SMOKE_ALBEDO * (LIGHT_COLOR * light_transmittance(world) + AMBIENT_COLOR);
       accum += transmittance * (1.0 - step_transmittance) * scattering;
     }
     transmittance *= step_transmittance;
-    t += STEP_SIZE;
+    t += step_size;
   }
 
   textureStore(screen, vec2<i32>(id.xy), vec4(accum, 1.0));
