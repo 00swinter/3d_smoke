@@ -15,11 +15,13 @@ const SMOOTH_STEPS = 4;
 const COARSE_STEPS = 20;
 // Matches DT in advect.wgsl. Forces and the noise clock advance by one fluid step per frame.
 const DT = 0.5;
-// Cursor stamps this many times its speed on the view plane. Above 1 throws past the brush.
+// Cursor velocity is this many times its speed on the view plane. Above 1 throws past the brush.
 const INJECT_GAIN = 2;
-// Hue drifts at most this many turns per second, so the brush stays saturated
-// and only walks to a new color over several seconds.
-const HUE_VEL_MAX = 0.08;
+// Peak density added per voxel/time of cursor speed. A still cursor adds nothing.
+const DOSE_PER_SPEED = 0.05;
+const DOSE_CAP = 1.25;
+// One full trip around the hue wheel every half second.
+const HUE_TURNS_PER_SEC = 0.8;
 const INJECT_SATURATION = 0.92;
 
 const hsvToRgb = (hue: number, saturation: number, value: number): [number, number, number] => {
@@ -271,16 +273,12 @@ try {
     size: 64,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  // center.xyz, radius, vel_size.xyz, painting, inject.xyz, pad, color.xyz.
+  // center.xyz, radius, vel_size.xyz, painting, inject.xyz, dose, color.xyz.
   // center and radius are velocity voxels. inject is cursor velocity in voxels per time unit.
   const emitterValue = new Float32Array(16);
   let injectHue = Math.random();
-  let injectHueVel = 0;
   const writeInjectColor = (dt: number) => {
-    injectHueVel += (Math.random() * 2 - 1) * dt * 0.15;
-    injectHueVel *= Math.exp(-dt * 0.35);
-    injectHueVel = Math.min(HUE_VEL_MAX, Math.max(-HUE_VEL_MAX, injectHueVel));
-    injectHue = (injectHue + injectHueVel * dt + 1) % 1;
+    injectHue = (injectHue + dt * HUE_TURNS_PER_SEC) % 1;
     const [r, g, b] = hsvToRgb(injectHue, INJECT_SATURATION, 1);
     emitterValue[12] = r;
     emitterValue[13] = g;
@@ -600,8 +598,11 @@ try {
     writeInjectColor(wallDt);
     writeCamera();
     writeCursorEmitter();
+    const cursorSpeed = Math.hypot(emitterValue[8], emitterValue[9], emitterValue[10]);
+    const injecting = painting && !orbiting && cursorSpeed > 0;
     emitterValue[3] = Number(radiusInput.value);
-    emitterValue[7] = painting && !orbiting ? 1 : 0;
+    emitterValue[7] = injecting ? 1 : 0;
+    emitterValue[11] = Math.min(DOSE_CAP, cursorSpeed * DOSE_PER_SPEED);
     writeEmitter();
 
     const encoder = device.createCommandEncoder();
@@ -638,7 +639,7 @@ try {
     ], scalarSize, 6);
 
     // Sharpen the ring and wrinkle it at the voxel scale before the emitter
-    // overwrites the source and the projection removes the extra divergence.
+    // adds into the source and the projection removes the extra divergence.
     if (confinement > 0 || curl > 0 || buoyancy !== 0) {
       swap(velocity);
       if (confinement > 0) {
@@ -657,17 +658,23 @@ try {
       ], velocitySize);
     }
 
-    dispatch(encoder, emitScalar, [
-      scalars.write.createView(),
-      { buffer: emitterBuffer },
-    ], scalarSize);
-    dispatch(encoder, emitVelocity, [
-      velocity.write.createView(),
-      { buffer: emitterBuffer },
-    ], velocitySize, 2);
-
-    swap(scalars);
-    swap(velocity);
+    // Read the post-advection field and write the other buffer, so a moving
+    // brush can add without the swap putting a stale copy back in front.
+    if (injecting) {
+      dispatch(encoder, emitScalar, [
+        scalars.read.createView(),
+        { buffer: emitterBuffer },
+        scalars.write.createView(),
+      ], scalarSize);
+      dispatch(encoder, emitVelocity, [
+        velocity.read.createView(),
+        { buffer: emitterBuffer },
+        velocity.write.createView(),
+      ], velocitySize, 3);
+    } else {
+      swap(scalars);
+      swap(velocity);
+    }
 
     // Outflow after advection, forces, and the emitter, before divergence.
     dispatch(encoder, boundary, [
