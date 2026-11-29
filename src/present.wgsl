@@ -1,12 +1,13 @@
 // Appended to sparse.wgsl.
-// 1) bake_light: indirect pass caching Beer-Lambert shadow optical depth into the sparse 160³ light pool.
-// 2) present: page-table empty-space skipping volumetric raymarcher with uniform-flow trilinear sampling & jitter.
+// 1) bake_light: indirect pass caching Beer-Lambert shadow optical depth into the sparse 320³ light pool.
+// 2) present: 128³ page-table empty-space skipping volumetric raymarcher with adaptive close-up stepping.
 
-const SIGMA: f32 = 38.0;
-const PRIMARY_STEP: f32 = 1.75 / 512.0;
-const SHADOW_STEP: f32 = 1.0 / 32.0;
-const SHADOW_SIGMA: f32 = 18.0;
-const LIGHT_COLOR: vec3<f32> = vec3<f32>(1.12, 1.0, 0.88);
+const SIGMA: f32 = 56.0;
+const FAR_STEP: f32 = 1.35 / VIRTUAL_SIZE_F;
+const NEAR_STEP: f32 = 0.35 / VIRTUAL_SIZE_F;
+const SHADOW_STEP: f32 = 1.0 / 48.0;
+const SHADOW_SIGMA: f32 = 24.0;
+const LIGHT_COLOR: vec3<f32> = vec3<f32>(1.14, 1.01, 0.89);
 
 struct Camera {
   pos: vec3<f32>,
@@ -69,8 +70,6 @@ fn interleaved_gradient(coord: vec2<f32>) -> f32 {
   return fract(52.9829189 * fract(dot(coord, vec2<f32>(0.06711056, 0.00583715))));
 }
 
-// Indirect compute pass over active bricks: caches sun optical depth tau_light per active voxel.
-// Followed by updateAprons(scratchPool, "scalar") so trilinear shadow lookups are seamless across bricks.
 @compute @workgroup_size(8, 8, 8)
 fn bake_light(
   @builtin(workgroup_id) workgroup_id: vec3<u32>,
@@ -89,8 +88,9 @@ fn bake_light(
 
   var tau_light = 0.0;
   var s = SHADOW_STEP * 0.5;
+  let max_page = vec3<i32>(PAGE_RESOLUTION - 1);
 
-  for (var iter = 0; iter < 14; iter++) {
+  for (var iter = 0; iter < 16; iter++) {
     if (s >= s_far || tau_light * SHADOW_SIGMA > 4.5) {
       break;
     }
@@ -98,7 +98,7 @@ fn bake_light(
     if (any(uvw <= vec3<f32>(0.0)) || any(uvw >= vec3<f32>(1.0))) {
       break;
     }
-    let l_page = clamp(vec3<i32>(floor(uvw * PAGE_RESOLUTION_F)), vec3<i32>(0), vec3<i32>(63));
+    let l_page = clamp(vec3<i32>(floor(uvw * PAGE_RESOLUTION_F)), vec3<i32>(0), max_page);
     let l_brick = textureLoad(page_table, l_page, 0).r;
     if (l_brick == EMPTY_BRICK) {
       let s_exit = page_exit_t(world, light_dir, light_inv, l_page);
@@ -116,14 +116,19 @@ fn bake_light(
   textureStore(light_out, texel, vec4<f32>(tau_light, 0.0, 0.0, 0.0));
 }
 
-fn on_brick_edge(ro: vec3<f32>, rd: vec3<f32>, t_hit: f32, screen_h: f32) -> bool {
+const WIRE_HULL_ALPHA: f32 = 0.58;
+const WIRE_INNER_ALPHA: f32 = 0.16;
+
+fn brick_edge_alpha(ro: vec3<f32>, rd: vec3<f32>, t_hit: f32, screen_h: f32) -> f32 {
   let local = fract((ro + rd * t_hit + vec3<f32>(0.5)) * PAGE_RESOLUTION_F);
   let edge = min(local, vec3<f32>(1.0) - local);
-  let reach = (2.0 / screen_h) * max(t_hit, 0.015) * PAGE_RESOLUTION_F;
-  let near_x = edge.x < reach;
-  let near_y = edge.y < reach;
-  let near_z = edge.z < reach;
-  return (near_x && near_y) || (near_x && near_z) || (near_y && near_z);
+  // Keep ~1.5 screen pixels wide at both far and close zoom so lines stay crisp against black.
+  let reach = clamp((1.65 / screen_h) * max(t_hit, 0.015) * PAGE_RESOLUTION_F, 0.014, 0.32);
+  let d_xy = max(edge.x, edge.y);
+  let d_xz = max(edge.x, edge.z);
+  let d_yz = max(edge.y, edge.z);
+  let d_edge = min(min(d_xy, d_xz), d_yz);
+  return 1.0 - smoothstep(reach * 0.45, reach, d_edge);
 }
 
 fn page_occupied(cell: vec3<i32>) -> bool {
@@ -133,9 +138,10 @@ fn page_occupied(cell: vec3<i32>) -> bool {
   return textureLoad(page_table, cell, 0).r != EMPTY_BRICK;
 }
 
-fn wire_hit(ro: vec3<f32>, rd: vec3<f32>, t_enter: f32, t_exit: f32, screen_h: f32) -> bool {
+fn wire_alpha(ro: vec3<f32>, rd: vec3<f32>, t_enter: f32, t_exit: f32, screen_h: f32) -> f32 {
+  let max_page = vec3<i32>(PAGE_RESOLUTION - 1);
   let p = ro + rd * t_enter + vec3<f32>(0.5);
-  var cell = clamp(vec3<i32>(floor(min(p, vec3<f32>(0.9999)) * PAGE_RESOLUTION_F)), vec3<i32>(0), vec3<i32>(63));
+  var cell = clamp(vec3<i32>(floor(min(p, vec3<f32>(0.9999)) * PAGE_RESOLUTION_F)), vec3<i32>(0), max_page);
   var step_x = 0;
   var step_y = 0;
   var step_z = 0;
@@ -165,11 +171,16 @@ fn wire_hit(ro: vec3<f32>, rd: vec3<f32>, t_enter: f32, t_exit: f32, screen_h: f
     t_delta_z = abs(cell_size / rd.z);
   }
 
-  if (page_occupied(cell) && on_brick_edge(ro, rd, t_enter, screen_h)) {
-    return true;
+  var alpha = 0.0;
+  if (page_occupied(cell)) {
+    alpha = max(alpha, brick_edge_alpha(ro, rd, t_enter, screen_h) * WIRE_HULL_ALPHA);
   }
 
-  for (var n = 0; n < 192; n++) {
+  let max_wire_steps = PAGE_RESOLUTION * 4;
+  for (var n = 0; n < max_wire_steps; n++) {
+    if (alpha >= WIRE_HULL_ALPHA - 0.002) {
+      break;
+    }
     var axis = 0;
     var t_cross = t_max_x;
     if (t_max_y < t_cross) {
@@ -181,7 +192,7 @@ fn wire_hit(ro: vec3<f32>, rd: vec3<f32>, t_enter: f32, t_exit: f32, screen_h: f
       t_cross = t_max_z;
     }
     if (t_cross > t_exit) {
-      return false;
+      break;
     }
     let occupied = page_occupied(cell);
     var next = cell;
@@ -195,15 +206,18 @@ fn wire_hit(ro: vec3<f32>, rd: vec3<f32>, t_enter: f32, t_exit: f32, screen_h: f
       next.z += step_z;
       t_max_z += t_delta_z;
     }
-    if ((occupied || page_occupied(next)) && on_brick_edge(ro, rd, t_cross, screen_h)) {
-      return true;
+    let next_occ = page_occupied(next);
+    if (occupied || next_occ) {
+      let edge_w = brick_edge_alpha(ro, rd, t_cross, screen_h);
+      let weight = select(WIRE_INNER_ALPHA, WIRE_HULL_ALPHA, occupied != next_occ);
+      alpha = max(alpha, edge_w * weight);
     }
-    if (any(next < vec3<i32>(0)) || any(next > vec3<i32>(63))) {
-      return false;
+    if (any(next < vec3<i32>(0)) || any(next > max_page)) {
+      break;
     }
     cell = next;
   }
-  return false;
+  return alpha;
 }
 
 @compute @workgroup_size(8, 8)
@@ -228,30 +242,35 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
     return;
   }
 
+  let max_page = vec3<i32>(PAGE_RESOLUTION - 1);
   let jitter = interleaved_gradient(vec2<f32>(id.xy));
-  var t = t_near + PRIMARY_STEP * jitter;
+  let base_step = clamp(max(t_near, 0.08) * 0.0022, NEAR_STEP, FAR_STEP);
+  var t = t_near + base_step * jitter;
   var transmittance = 1.0;
   var accum = vec3<f32>(0.0);
 
   if (debug_view.smoke != 0u) {
-    for (var cell_iter = 0; cell_iter < 224; cell_iter++) {
+    let max_cell_iters = PAGE_RESOLUTION * 4;
+    for (var cell_iter = 0; cell_iter < max_cell_iters; cell_iter++) {
       if (t >= t_far || transmittance < 0.008) {
         break;
       }
 
       let uvw0 = camera.pos + ray_dir * t + vec3<f32>(0.5);
-      let page = clamp(vec3<i32>(floor(uvw0 * PAGE_RESOLUTION_F)), vec3<i32>(0), vec3<i32>(63));
+      let page = clamp(vec3<i32>(floor(uvw0 * PAGE_RESOLUTION_F)), vec3<i32>(0), max_page);
       let t_cell_exit = page_exit_t(camera.pos, ray_dir, inv_dir, page);
       let brick_id = textureLoad(page_table, page, 0).r;
 
+      let step_size = clamp(t * 0.0022, NEAR_STEP, FAR_STEP);
+
       if (brick_id == EMPTY_BRICK) {
-        let k_next = floor((max(t_cell_exit, t) - t_near) / PRIMARY_STEP - jitter) + 1.0;
-        t = t_near + (k_next + jitter) * PRIMARY_STEP;
+        let k_next = floor((max(t_cell_exit, t) - t_near) / step_size - jitter) + 1.0;
+        t = t_near + (k_next + jitter) * step_size;
         continue;
       }
 
       let t_limit = min(t_cell_exit, t_far);
-      for (var sub = 0; sub < 12; sub++) {
+      for (var sub = 0; sub < 28; sub++) {
         if (t > t_limit || t >= t_far || transmittance < 0.008) {
           break;
         }
@@ -262,30 +281,32 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
 
         if (debug_view.mode == 2u) {
           let vel = textureSampleLevel(velocity_pool, linear_sampler, pool_uvw, 0.0).xyz;
-          let mag = length(vel) * 0.14;
+          let mag = length(vel) * 0.22;
           if (mag > 0.004) {
-            let step_tr = exp(-mag * 12.0 * PRIMARY_STEP);
+            let step_tr = exp(-mag * 18.0 * step_size);
             let col = normalize(abs(vel) + vec3<f32>(1e-4));
             accum += transmittance * (1.0 - step_tr) * col * 1.4;
             transmittance *= step_tr;
           }
         } else if (debug_view.mode == 3u) {
           let p = textureSampleLevel(pressure_pool, linear_sampler, pool_uvw, 0.0).x;
-          let mag = abs(p) * 0.25;
+          let mag = abs(p) * 0.35;
           if (mag > 0.003) {
-            let step_tr = exp(-mag * 14.0 * PRIMARY_STEP);
+            let step_tr = exp(-mag * 20.0 * step_size);
             let col = select(vec3<f32>(0.2, 0.55, 1.0), vec3<f32>(1.0, 0.42, 0.15), p >= 0.0);
             accum += transmittance * (1.0 - step_tr) * col * 1.5;
             transmittance *= step_tr;
           }
         } else {
           let voxel = textureSampleLevel(scalars_pool, linear_sampler, pool_uvw, 0.0);
-          let density = voxel.r;
-          if (density > 0.001) {
-            let step_tr = exp(-density * SIGMA * PRIMARY_STEP);
+          let raw_density = voxel.r;
+          if (raw_density > 0.005) {
+            // Sharpen soft linear transitions slightly so thin tendrils stay crisp at macro zoom.
+            let density = pow(raw_density, 1.12) * 1.08;
+            let step_tr = exp(-density * SIGMA * step_size);
             let tau_sun = textureSampleLevel(light_pool, linear_sampler, pool_uvw, 0.0).r;
             let sun_trans = exp(-max(tau_sun, 0.0) * SHADOW_SIGMA);
-            let albedo = clamp(voxel.gba / density, vec3<f32>(0.0), vec3<f32>(1.0));
+            let albedo = clamp(voxel.gba / max(raw_density, 1e-4), vec3<f32>(0.0), vec3<f32>(1.0));
             let sky_ambient = mix(
               vec3<f32>(0.08, 0.095, 0.145),
               vec3<f32>(0.19, 0.22, 0.30),
@@ -296,18 +317,21 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
             transmittance *= step_tr;
           }
         }
-        t += PRIMARY_STEP;
+        t += step_size;
       }
 
       if (t <= t_cell_exit) {
-        let k_next = floor((max(t_cell_exit, t) - t_near) / PRIMARY_STEP - jitter) + 1.0;
-        t = t_near + (k_next + jitter) * PRIMARY_STEP;
+        let k_next = floor((max(t_cell_exit, t) - t_near) / step_size - jitter) + 1.0;
+        t = t_near + (k_next + jitter) * step_size;
       }
     }
   }
 
-  if (debug_view.wireframe != 0u && wire_hit(camera.pos, ray_dir, t_near, t_far, size.y)) {
-    accum = mix(accum, vec3<f32>(0.55, 0.86, 1.0), 0.88);
+  if (debug_view.wireframe != 0u) {
+    let w_alpha = wire_alpha(camera.pos, ray_dir, t_near, t_far, size.y);
+    if (w_alpha > 0.0) {
+      accum += vec3<f32>(0.62, 0.88, 1.0) * (w_alpha * mix(0.4, 1.0, transmittance));
+    }
   }
 
   textureStore(screen, vec2<i32>(id.xy), vec4<f32>(accum, 1.0));

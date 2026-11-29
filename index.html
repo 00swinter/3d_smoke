@@ -41,7 +41,7 @@
       <div id="mode"></div>
       <label id="radius-control">
         radius
-        <input id="radius" type="range" min="6" max="96" step="1" value="26" />
+        <input id="radius" type="range" min="4" max="64" step="1" value="16" />
         <span id="radius-label"></span>
       </label>
       <label id="confine-control">
@@ -65,13 +65,14 @@
         <span id="expansion-label"></span>
       </div>
       <div id="domain-info">
-        <span id="domain-label">virtual 512³ · page 64³ · pool 4096 × 10³</span>
+        <span id="domain-label">virtual 512³ · page 64³ · pool 32768 × 10³ · Δx 0.04m</span>
         <span class="debug-note">Left-drag paints smoke. Right-click or Space triggers a radial thermal blast. Middle-drag orbits, wheel zooms.</span>
       </div>
       <div id="debug">
         <span class="res-name">debug</span>
         <label><input id="wire-bricks" type="checkbox" /> brick wireframe</label>
         <label><input id="smoke-debug" type="checkbox" checked /> smoke</label>
+        <span id="brick-count" class="debug-note"></span>
       </div>
     </div>
     <script type="module" src="/src/main.ts"></script>

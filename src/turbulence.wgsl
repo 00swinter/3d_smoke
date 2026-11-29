@@ -1,4 +1,4 @@
-// Appended to sparse.wgsl. Indirect 3D vorticity confinement, divergence-free curl turbulence, and buoyancy.
+// Appended to sparse.wgsl. Indirect 3D vorticity confinement, 5-octave fine curl cascade, and buoyancy.
 
 struct Turbulence {
   confinement: f32,
@@ -11,7 +11,7 @@ struct Turbulence {
   pad2: f32,
 }
 
-const MAX_FORCE_SPEED: f32 = 14.0;
+const MAX_FORCE_SPEED: f32 = 14.5;
 
 fn hash13(p: vec3<f32>) -> f32 {
   var p3 = fract(p * 0.1031);
@@ -61,18 +61,18 @@ fn curl_octave(p: vec3<f32>, wavelength: f32, seed: f32) -> vec3<f32> {
   return freq * vec3<f32>(gz.y - gy.z, gx.z - gz.x, gy.x - gx.y);
 }
 
-// Four octaves (24, 12, 6, 3 voxels) scaled for the 512³ virtual grid.
+// Five octaves (28, 14, 7, 3.5, 1.75 voxels) wrinkle 512³ plumes right down to sub-2-voxel tendrils.
 fn curl_noise(pos: vec3<f32>, time: f32) -> vec3<f32> {
   var v = vec3<f32>(0.0);
-  var wavelength = 24.0;
+  var wavelength = 28.0;
   var amp = 1.0;
-  for (var octave = 0; octave < 4; octave++) {
-    let drift = vec3<f32>(0.9, 0.45, 0.7) + f32(octave) * vec3<f32>(0.35, 0.5, 0.28);
+  for (var octave = 0; octave < 5; octave++) {
+    let drift = vec3<f32>(1.1, 0.55, 0.85) + f32(octave) * vec3<f32>(0.42, 0.6, 0.34);
     v += amp * curl_octave(pos + time * drift, wavelength, f32(octave) * 23.0);
     wavelength *= 0.5;
-    amp *= 0.5;
+    amp *= 0.55;
   }
-  return v * 4.2;
+  return v * 5.6;
 }
 
 @group(0) @binding(0) var<storage, read> active_bricks: ActiveBricks;
@@ -84,7 +84,6 @@ fn curl_noise(pos: vec3<f32>, time: f32) -> vec3<f32> {
 @group(0) @binding(6) var velocity_out: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(7) var<uniform> turbulence: Turbulence;
 
-// ω = curl(v) using synchronized 10³ velocity slot. Stores (ω.xyz, |ω|).
 @compute @workgroup_size(8, 8, 8)
 fn vorticity(
   @builtin(workgroup_id) workgroup_id: vec3<u32>,
@@ -108,7 +107,6 @@ fn vorticity(
   textureStore(vorticity_out, texel, vec4<f32>(w, length(w)));
 }
 
-// N = grad(|ω|) / |grad(|ω|)|, force = confinement * (N × ω).
 fn confine_force(texel: vec3<i32>) -> vec3<f32> {
   let center = textureLoad(vorticity_in, texel, 0);
   let omega = center.xyz;
@@ -139,24 +137,24 @@ fn confine(
 
   var vel = textureLoad(velocity_in, texel, 0).xyz;
   let density = textureLoad(scalars_in, texel, 0).r;
-  let mask = smoothstep(0.02, 0.18, density);
+  let mask = smoothstep(0.03, 0.22, density);
 
-  var force = vec3<f32>(0.0, 0.36 * turbulence.buoyancy * density, 0.0);
+  var force = vec3<f32>(0.0, 0.48 * turbulence.buoyancy * density, 0.0);
 
   if (turbulence.noise > 0.0) {
     var kick = turbulence.noise * curl_noise(vec3<f32>(global_voxel), turbulence.time);
     let kick_len = length(kick);
-    if (kick_len > 2.5) {
-      kick *= 2.5 / kick_len;
+    if (kick_len > 5.5) {
+      kick *= 5.5 / kick_len;
     }
     force += kick;
   }
 
   if (turbulence.confinement > 0.0) {
-    var spin = turbulence.confinement * confine_force(texel);
+    var spin = turbulence.confinement * 1.85 * confine_force(texel);
     let spin_len = length(spin);
-    if (spin_len > 5.0) {
-      spin *= 5.0 / spin_len;
+    if (spin_len > 9.0) {
+      spin *= 9.0 / spin_len;
     }
     force += spin;
   }

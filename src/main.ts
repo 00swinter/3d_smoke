@@ -9,7 +9,9 @@ import presentShader from "./present.wgsl?raw";
 import turbulenceShader from "./turbulence.wgsl?raw";
 import {
   BRICK_CAPACITY,
+  PAGE_RESOLUTION,
   VIRTUAL_RESOLUTION,
+  VOXEL_SIZE_METERS,
   createSparseDomain,
   dispatchUpdateAprons,
   sparseMapSource,
@@ -18,9 +20,9 @@ import {
 
 const PRESSURE_STEPS = 12;
 const DT = 0.5;
-const INJECT_GAIN = 0.55;
-const DOSE_PER_SPEED = 0.24;
-const DOSE_CAP = 2.5;
+const INJECT_GAIN = 0.48;
+const DOSE_PER_SPEED = 0.32;
+const DOSE_CAP = 3.0;
 const HUE_TURNS_PER_SEC = 0.65;
 const INJECT_SATURATION = 0.9;
 const BURST_DURATION_FRAMES = 14;
@@ -57,16 +59,20 @@ const expansionLabel = document.querySelector("#expansion-label");
 const modeLabel = document.querySelector("#mode");
 const wireInput = document.querySelector<HTMLInputElement>("#wire-bricks");
 const smokeInput = document.querySelector<HTMLInputElement>("#smoke-debug");
+const brickCountLabel = document.querySelector("#brick-count");
+const domainLabel = document.querySelector("#domain-label");
 
 if (
   !canvas || !stats || !radiusInput || !radiusLabel ||
   !confineInput || !confineLabel || !curlInput || !curlLabel ||
   !buoyancyInput || !buoyancyLabel || !burstButton ||
   !expansionInput || !expansionLabel || !modeLabel ||
-  !wireInput || !smokeInput
+  !wireInput || !smokeInput || !brickCountLabel || !domainLabel
 ) {
   throw new Error("Missing required HUD elements.");
 }
+domainLabel.textContent =
+  `virtual ${VIRTUAL_RESOLUTION}³ · page ${PAGE_RESOLUTION}³ · pool ${BRICK_CAPACITY} × 10³ · Δx ${VOXEL_SIZE_METERS}m`;
 
 const MODE_NAMES = ["density", "velocity", "pressure"];
 let mode = 1;
@@ -235,17 +241,20 @@ try {
   buoyancyInput.addEventListener("input", () => showTune(buoyancyInput, buoyancyLabel));
   expansionInput.addEventListener("input", () => showTune(expansionInput, expansionLabel));
 
-  // 24 floats = 96 bytes matching struct Emitter in sparse.wgsl.
+  // 28 floats = 112 bytes matching struct Emitter in sparse.wgsl.
   const emitterBuffer = device.createBuffer({
     label: "emitter",
-    size: 96,
+    size: 112,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const emitterValue = new Float32Array(24);
+  const emitterValue = new Float32Array(28);
   emitterValue[0] = VIRTUAL_RESOLUTION * 0.5;
   emitterValue[1] = VIRTUAL_RESOLUTION * 0.5;
   emitterValue[2] = VIRTUAL_RESOLUTION * 0.5;
   emitterValue[3] = Number(radiusInput.value);
+  emitterValue[24] = emitterValue[0];
+  emitterValue[25] = emitterValue[1];
+  emitterValue[26] = emitterValue[2];
 
   let injectHue = Math.random();
   const writeInjectColor = (dt: number) => {
@@ -365,7 +374,7 @@ try {
     } else {
       burstCenter = [VIRTUAL_RESOLUTION * 0.5, VIRTUAL_RESOLUTION * 0.36, VIRTUAL_RESOLUTION * 0.5];
     }
-    burstRadius = Math.max(22, Number(radiusInput.value) * 1.35);
+    burstRadius = Math.max(16, Number(radiusInput.value) * 1.35);
     const warmHue = (injectHue + 0.08) % 1;
     burstColor = hsvToRgb(warmHue, 0.85, 1.0);
     burstFramesLeft = BURST_DURATION_FRAMES;
@@ -493,21 +502,30 @@ try {
         emitterValue[11] = 0;
       } else {
         const curr = clipToCube(cursorOnPlane(cursorU, cursorV));
+        const currX = toVirtualVoxel(curr.x);
+        const currY = toVirtualVoxel(curr.y);
+        const currZ = toVirtualVoxel(curr.z);
         if (moved) {
           const prev = clipToCube(cursorOnPlane(prevU, prevV));
           const voxelsPerTime = (VIRTUAL_RESOLUTION / DT) * INJECT_GAIN;
           emitterValue[4] = (curr.x - prev.x) * voxelsPerTime;
           emitterValue[5] = (curr.y - prev.y) * voxelsPerTime;
           emitterValue[6] = (curr.z - prev.z) * voxelsPerTime;
+          emitterValue[24] = toVirtualVoxel(prev.x);
+          emitterValue[25] = toVirtualVoxel(prev.y);
+          emitterValue[26] = toVirtualVoxel(prev.z);
         } else {
           emitterValue[4] = 0;
           emitterValue[5] = 0;
           emitterValue[6] = 0;
+          emitterValue[24] = currX;
+          emitterValue[25] = currY;
+          emitterValue[26] = currZ;
         }
         placeBrush = false;
-        emitterValue[0] = toVirtualVoxel(curr.x);
-        emitterValue[1] = toVirtualVoxel(curr.y);
-        emitterValue[2] = toVirtualVoxel(curr.z);
+        emitterValue[0] = currX;
+        emitterValue[1] = currY;
+        emitterValue[2] = currZ;
         prevU = cursorU;
         prevV = cursorV;
 
@@ -529,21 +547,30 @@ try {
       emitterValue[17] = burstColor[1];
       emitterValue[18] = burstColor[2];
       emitterValue[19] = strength * phase * phase;
-      emitterValue[20] = 1.45 * phase;
+      emitterValue[20] = 1.65 * phase;
       burstFramesLeft -= 1;
     } else {
       emitterValue[19] = 0;
       emitterValue[20] = 0;
     }
+    emitterValue[21] = simTime;
 
     device.queue.writeBuffer(emitterBuffer, 0, emitterValue);
   };
+
+  const brickCountReadBuffer = device.createBuffer({
+    size: 4,
+    usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+  });
+  let brickStatsPending = false;
+  let lastBrickSampleAt = 0;
 
   let last = performance.now();
   let sampleMs = 0;
   let sampleFrames = 0;
 
   const frame = () => {
+    let shouldSampleBricks = false;
     const scale = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.max(1, Math.floor(canvas.clientWidth * scale));
     const height = Math.max(1, Math.floor(canvas.clientHeight * scale));
@@ -610,7 +637,8 @@ try {
     ]);
 
     if (injecting || bursting) {
-      dispatchFixed(encoder, seedEmitterBricks, 16, 16, 16, [
+      const groups = PAGE_RESOLUTION / 4;
+      dispatchFixed(encoder, seedEmitterBricks, groups, groups, groups, [
         { binding: 0, resource: pageTableView },
         { binding: 1, resource: { buffer: sparse.freeBricksBuffer } },
         { binding: 3, resource: { buffer: sparse.activeBricksScratchBuffer } },
@@ -808,6 +836,9 @@ try {
       ]);
       dispatchUpdateAprons(encoder, sparse.scratchPool, "scalar");
     }
+    if (smokeInput.checked && mode === 3) {
+      dispatchUpdateAprons(encoder, sparse.pressurePool.read, "scalar");
+    }
 
     dispatchFixed(
       encoder,
@@ -828,7 +859,29 @@ try {
       ],
     );
 
+    if (!brickStatsPending && nowStart - lastBrickSampleAt >= 200) {
+      encoder.copyBufferToBuffer(sparse.indirectArgsBuffer, 0, brickCountReadBuffer, 0, 4);
+      shouldSampleBricks = true;
+    }
+
     device.queue.submit([encoder.finish()]);
+
+    if (shouldSampleBricks) {
+      brickStatsPending = true;
+      lastBrickSampleAt = nowStart;
+      void brickCountReadBuffer
+        .mapAsync(GPUMapMode.READ)
+        .then(() => {
+          const active = new Uint32Array(brickCountReadBuffer.getMappedRange())[0];
+          brickCountReadBuffer.unmap();
+          const pct = ((active / BRICK_CAPACITY) * 100).toFixed(1);
+          brickCountLabel.textContent = `bricks: ${active} / ${BRICK_CAPACITY} (${pct}%)`;
+          brickStatsPending = false;
+        })
+        .catch(() => {
+          brickStatsPending = false;
+        });
+    }
 
     const nowEnd = performance.now();
     sampleMs += nowEnd - last;

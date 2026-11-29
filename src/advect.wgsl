@@ -1,9 +1,10 @@
 // Appended to sparse.wgsl. Indirect MacCormack scalar advection and semi-Lagrangian velocity advection.
 
 const DT: f32 = 0.5;
-const VELOCITY_DRAG: f32 = 0.988;
-const DISSIPATION: f32 = 0.07;
-const MAX_ADVECT_SPEED: f32 = 14.0;
+const VELOCITY_DRAG: f32 = 0.992;
+const DISSIPATION: f32 = 0.065;
+const LINEAR_EVAPORATION: f32 = 0.0014;
+const MAX_ADVECT_SPEED: f32 = 14.5;
 
 struct Bounds4 {
   lo: vec4<f32>,
@@ -120,12 +121,15 @@ fn maccormack(
     any(back_pos < vec3<f32>(1.5)) || any(back_pos > vec3<f32>(VIRTUAL_SIZE_F - 1.5)) ||
     any(fwd_pos < vec3<f32>(1.5)) || any(fwd_pos > vec3<f32>(VIRTUAL_SIZE_F - 1.5));
 
-  let dep_clamped = clamp(back_pos, vec3<f32>(0.0), vec3<f32>(511.9995));
-  let dep_page = vec3<i32>(floor(dep_clamped * 0.125));
+  let max_coord = vec3<f32>(VIRTUAL_SIZE_F - 0.01);
+  let max_page = vec3<i32>(PAGE_RESOLUTION - 1);
+
+  let dep_clamped = clamp(back_pos, vec3<f32>(0.0), max_coord);
+  let dep_page = min(vec3<i32>(floor(dep_clamped * 0.125)), max_page);
   let dep_brick = textureLoad(page_table, dep_page, 0).r;
 
-  let fwd_clamped = clamp(fwd_pos, vec3<f32>(0.0), vec3<f32>(511.9995));
-  let fwd_page = vec3<i32>(floor(fwd_clamped * 0.125));
+  let fwd_clamped = clamp(fwd_pos, vec3<f32>(0.0), max_coord);
+  let fwd_page = min(vec3<i32>(floor(fwd_clamped * 0.125)), max_page);
   let fwd_brick = textureLoad(page_table, fwd_page, 0).r;
 
   var fallback = near_boundary ||
@@ -148,6 +152,13 @@ fn maccormack(
     advected = select(corrected, predicted, overshoot);
   }
 
-  advected = max(advected, vec4<f32>(0.0)) * exp(-DISSIPATION * DT);
+  advected = max(advected, vec4<f32>(0.0));
+  let prev_d = advected.r;
+  if (prev_d > 1e-5) {
+    let next_d = max(prev_d * exp(-DISSIPATION * DT) - LINEAR_EVAPORATION * DT, 0.0);
+    advected *= (next_d / prev_d);
+  } else {
+    advected = vec4<f32>(0.0);
+  }
   textureStore(scalar_write, texel, advected);
 }

@@ -96,13 +96,26 @@ fn update_aprons_velocity(
   textureStore(pool, vec3<i32>(pool_origin(brick_id) + local_id), value);
 }
 
-@compute @workgroup_size(10, 10, 10)
+// Jacobi & gradient only read the 6 orthogonal face aprons (384 texels = 12 warps instead of 32).
+@compute @workgroup_size(64, 6, 1)
 fn update_aprons_pressure(
   @builtin(workgroup_id) workgroup_id: vec3<u32>,
-  @builtin(local_invocation_id) local_id: vec3<u32>,
+  @builtin(local_invocation_id) tid: vec3<u32>,
 ) {
-  if (is_interior(local_id)) {
-    return;
+  let u = (tid.x & 7u) + 1u;
+  let v = (tid.x >> 3u) + 1u;
+  let face = tid.y;
+  var local_id = vec3<u32>(0u, u, v);
+  if (face == 1u) {
+    local_id = vec3<u32>(9u, u, v);
+  } else if (face == 2u) {
+    local_id = vec3<u32>(u, 0u, v);
+  } else if (face == 3u) {
+    local_id = vec3<u32>(u, 9u, v);
+  } else if (face == 4u) {
+    local_id = vec3<u32>(u, v, 0u);
+  } else if (face == 5u) {
+    local_id = vec3<u32>(u, v, 9u);
   }
 
   let brick_id = active_bricks.ids[workgroup_id.x];

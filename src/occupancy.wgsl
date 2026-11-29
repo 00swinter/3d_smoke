@@ -1,4 +1,5 @@
-// Appended to sparse.wgsl. Pure-GPU dynamic brick allocation, halo dilation, and grace-period recycling.
+// Appended to sparse.wgsl. Pure-GPU dynamic brick allocation, density-driven dilation, and recycling.
+// Rule: Allocate and retain bricks ONLY where density > 0.005 (faint velocity in empty air is ignored).
 
 @group(0) @binding(0) var page_table_write: texture_storage_3d<r32uint, write>;
 @group(0) @binding(1) var<storage, read_write> free_bricks: FreeBricks;
@@ -12,29 +13,26 @@
 @group(0) @binding(9) var velocity_pool: texture_3d<f32>;
 @group(0) @binding(10) var<storage, read_write> survivor_indirect: IndirectArgs;
 @group(0) @binding(11) var<storage, read_write> new_bricks: NewBricks;
+
 struct NewBricksRead {
   count: u32,
   groups_y: u32,
   groups_z: u32,
   pad0: u32,
-  ids: array<u32, 4096>,
+  ids: array<u32, BRICK_CAPACITY_U>,
 }
 
 @group(0) @binding(12) var<uniform> emitter: Emitter;
 @group(0) @binding(13) var clear_pool_out: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(14) var<storage, read> new_bricks_read: NewBricksRead;
 
-const DENSITY_KEEP: f32 = 0.0025;
-const VELOCITY_KEEP: f32 = 0.25;
-const DENSITY_DILATE: f32 = 0.005;
-const VELOCITY_DILATE: f32 = 0.2;
-const GRACE_FRAMES: u32 = 24u;
+const DENSITY_ALLOC: f32 = 0.005;
+const ADVECT_DT: f32 = 0.5;
+const GRACE_FRAMES: u32 = 8u;
 
 var<workgroup> wg_occupied: atomic<u32>;
 var<workgroup> wg_dilate: atomic<u32>;
 
-// Indirect over prevIndirectArgsBuffer: scans only active bricks for smoke density or outward velocity,
-// builds 26-neighbor dilation masks, and recycles empty bricks after GRACE_FRAMES with zero CPU readback.
 @compute @workgroup_size(8, 8, 8)
 fn evaluate_and_recycle(
   @builtin(workgroup_id) workgroup_id: vec3<u32>,
@@ -50,20 +48,20 @@ fn evaluate_and_recycle(
   let brick_id = active_in.ids[workgroup_id.x];
   let texel = vec3<i32>(interior_texel(brick_id, local_pos));
   let dens = textureLoad(scalars_pool, texel, 0).r;
-  let vel = textureLoad(velocity_pool, texel, 0).xyz;
-  let speed = length(vel);
 
-  if (dens > DENSITY_KEEP || (dens > 0.0006 && speed > VELOCITY_KEEP)) {
+  // Strict density > 0.005 occupancy & dilation rule (faint velocity alone never allocates/retains bricks).
+  if (dens > DENSITY_ALLOC) {
     atomicStore(&wg_occupied, 1u);
-  }
 
-  if (dens > DENSITY_DILATE || (dens > 0.001 && speed > VELOCITY_DILATE)) {
-    let rx_lo = (dens > DENSITY_DILATE && local_pos.x <= 1u) || (local_pos.x <= 3u && vel.x < -VELOCITY_DILATE);
-    let rx_hi = (dens > DENSITY_DILATE && local_pos.x >= 6u) || (local_pos.x >= 4u && vel.x > VELOCITY_DILATE);
-    let ry_lo = (dens > DENSITY_DILATE && local_pos.y <= 1u) || (local_pos.y <= 3u && vel.y < -VELOCITY_DILATE);
-    let ry_hi = (dens > DENSITY_DILATE && local_pos.y >= 6u) || (local_pos.y >= 4u && vel.y > VELOCITY_DILATE);
-    let rz_lo = (dens > DENSITY_DILATE && local_pos.z <= 1u) || (local_pos.z <= 3u && vel.z < -VELOCITY_DILATE);
-    let rz_hi = (dens > DENSITY_DILATE && local_pos.z >= 6u) || (local_pos.z >= 4u && vel.z > VELOCITY_DILATE);
+    let vel = textureLoad(velocity_pool, texel, 0).xyz;
+    let next_local = vec3<f32>(local_pos) + vec3<f32>(0.5) + ADVECT_DT * vel;
+
+    let rx_lo = local_pos.x == 0u || next_local.x < 0.25;
+    let rx_hi = local_pos.x == 7u || next_local.x > 7.75;
+    let ry_lo = local_pos.y == 0u || next_local.y < 0.25;
+    let ry_hi = local_pos.y == 7u || next_local.y > 7.75;
+    let rz_lo = local_pos.z == 0u || next_local.z < 0.25;
+    let rz_hi = local_pos.z == 7u || next_local.z > 7.75;
 
     var mask = 0u;
     for (var dz = -1; dz <= 1; dz++) {
@@ -114,7 +112,6 @@ fn evaluate_and_recycle(
         dilate_masks[slot] = 0u;
         brick_coords.coord[brick_id] = vec4<u32>(page, next_age);
       } else {
-        // Grace period elapsed: return brick to free-list stack and clear page table.
         let push_idx = atomicAdd(&free_bricks.free_count, 1u);
         free_bricks.ids[push_idx] = brick_id;
         atomicStore(&page_claimed[page_flat_index(page)], 0u);
@@ -169,7 +166,6 @@ fn try_claim_page(target_page: vec3<i32>) {
   textureStore(page_table_write, target_page, vec4<u32>(brick_id, 0u, 0u, 0u));
 }
 
-// Indirect over survivorIndirectArgsBuffer: claims 26-connected neighbor bricks flagged by active bricks.
 @compute @workgroup_size(32)
 fn dilate_bricks(
   @builtin(workgroup_id) workgroup_id: vec3<u32>,
@@ -192,7 +188,6 @@ fn dilate_bricks(
   try_claim_page(page + vec3<i32>(dx, dy, dz));
 }
 
-// Dispatched only while painting or triggering an active burst.
 @compute @workgroup_size(4, 4, 4)
 fn seed_emitter_bricks(@builtin(global_invocation_id) page: vec3<u32>) {
   if (any(page >= vec3<u32>(PAGE_RESOLUTION_U))) {
@@ -201,21 +196,30 @@ fn seed_emitter_bricks(@builtin(global_invocation_id) page: vec3<u32>) {
 
   let box_min = vec3<f32>(page * 8u);
   let box_max = box_min + vec3<f32>(8.0);
+  let box_center = box_min + vec3<f32>(4.0);
   var needed = false;
 
-  if (emitter.painting > 0.5 && (emitter.dose > 0.0 || dot(emitter.inject, emitter.inject) > 0.0)) {
-    let closest = clamp(emitter.center, box_min, box_max);
-    let diff = closest - emitter.center;
-    let reach = emitter.radius + 8.0;
+  // Allocate emitter bricks only when injecting density > 0.005 (ignore velocity-only motion).
+  if (emitter.painting > 0.5 && emitter.dose > DENSITY_ALLOC) {
+    let ab = emitter.center - emitter.prev_center;
+    let len2 = dot(ab, ab);
+    var seg_pt = emitter.center;
+    if (len2 > 1e-4) {
+      let h = clamp(dot(box_center - emitter.prev_center, ab) / len2, 0.0, 1.0);
+      seg_pt = emitter.prev_center + ab * h;
+    }
+    let closest = clamp(seg_pt, box_min, box_max);
+    let diff = closest - seg_pt;
+    let reach = emitter.radius + 3.0;
     if (dot(diff, diff) <= reach * reach) {
       needed = true;
     }
   }
 
-  if (!needed && (emitter.expansion_rate > 0.0 || emitter.burst_dose > 0.0)) {
+  if (!needed && emitter.burst_dose > DENSITY_ALLOC) {
     let closest = clamp(emitter.burst_center, box_min, box_max);
     let diff = closest - emitter.burst_center;
-    let reach = emitter.burst_radius + 10.0;
+    let reach = emitter.burst_radius + 4.0;
     if (dot(diff, diff) <= reach * reach) {
       needed = true;
     }
@@ -232,7 +236,6 @@ fn finish_allocate() {
   atomicStore(&free_bricks.free_count, free_bricks.available - claimed);
 }
 
-// Indirect over newBrickIndirectArgsBuffer: zeros the full 10³ slot (core + apron) of newly allocated bricks.
 @compute @workgroup_size(10, 10, 10)
 fn clear_new_bricks(
   @builtin(workgroup_id) workgroup_id: vec3<u32>,
