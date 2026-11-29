@@ -1,6 +1,7 @@
 // Appended to sparse.wgsl.
 // 1) bake_light: indirect pass caching Beer-Lambert shadow optical depth into the sparse 320³ light pool.
-// 2) present: 128³ page-table empty-space skipping volumetric raymarcher with adaptive close-up stepping.
+// 2) present: page-table volumetric raymarcher, plus a ground plane and small red corner marks
+//    on the virtual domain so the viewport stays easy to orient.
 
 const SIGMA: f32 = 56.0;
 const FAR_STEP: f32 = 1.35 / VIRTUAL_SIZE_F;
@@ -8,6 +9,9 @@ const NEAR_STEP: f32 = 0.35 / VIRTUAL_SIZE_F;
 const SHADOW_STEP: f32 = 1.0 / 48.0;
 const SHADOW_SIGMA: f32 = 24.0;
 const LIGHT_COLOR: vec3<f32> = vec3<f32>(1.14, 1.01, 0.89);
+const FLOOR_Y: f32 = -0.5;
+const FLOOR_TILE: f32 = 0.25;
+const CORNER_TICK: f32 = 0.085;
 
 struct Camera {
   pos: vec3<f32>,
@@ -70,6 +74,10 @@ fn interleaved_gradient(coord: vec2<f32>) -> f32 {
   return fract(52.9829189 * fract(dot(coord, vec2<f32>(0.06711056, 0.00583715))));
 }
 
+fn sun_dir() -> vec3<f32> {
+  return normalize(vec3<f32>(0.48, 1.0, 0.34));
+}
+
 @compute @workgroup_size(8, 8, 8)
 fn bake_light(
   @builtin(workgroup_id) workgroup_id: vec3<u32>,
@@ -81,7 +89,7 @@ fn bake_light(
   let texel = vec3<i32>(interior_texel(brick_id, local_pos));
 
   let world = (vec3<f32>(global_voxel) + vec3<f32>(0.5)) / VIRTUAL_SIZE_F - vec3<f32>(0.5);
-  let light_dir = normalize(vec3<f32>(0.48, 1.0, 0.34));
+  let light_dir = sun_dir();
   let light_inv = safe_inv_dir(light_dir);
   let span = cube_span(world, light_inv);
   let s_far = min(span.y, 1.2);
@@ -122,7 +130,7 @@ const WIRE_INNER_ALPHA: f32 = 0.16;
 fn brick_edge_alpha(ro: vec3<f32>, rd: vec3<f32>, t_hit: f32, screen_h: f32) -> f32 {
   let local = fract((ro + rd * t_hit + vec3<f32>(0.5)) * PAGE_RESOLUTION_F);
   let edge = min(local, vec3<f32>(1.0) - local);
-  // Keep ~1.5 screen pixels wide at both far and close zoom so lines stay crisp against black.
+  // Keep ~1.5 screen pixels wide at both far and close zoom so lines stay crisp.
   let reach = clamp((1.65 / screen_h) * max(t_hit, 0.015) * PAGE_RESOLUTION_F, 0.014, 0.32);
   let d_xy = max(edge.x, edge.y);
   let d_xz = max(edge.x, edge.z);
@@ -220,6 +228,140 @@ fn wire_alpha(ro: vec3<f32>, rd: vec3<f32>, t_enter: f32, t_exit: f32, screen_h:
   return alpha;
 }
 
+fn backdrop(rd: vec3<f32>) -> vec3<f32> {
+  let up = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+  return mix(vec3<f32>(0.23, 0.235, 0.245), vec3<f32>(0.12, 0.124, 0.135), smoothstep(0.2, 1.0, up));
+}
+
+// Box-filtered checker. p is in tile units; fw is the pixel footprint in those same units.
+fn checkers(p: vec2<f32>, fw: f32) -> f32 {
+  let w = vec2<f32>(clamp(fw, 1e-3, 1.5));
+  let i = 2.0 * (
+    abs(fract((p - 0.5 * w) * 0.5) - 0.5) - abs(fract((p + 0.5 * w) * 0.5) - 0.5)
+  ) / w;
+  return clamp(0.5 - 0.5 * i.x * i.y, 0.0, 1.0);
+}
+
+fn floor_shadow(p: vec3<f32>, jitter: f32) -> f32 {
+  if (debug_view.smoke == 0u || max(abs(p.x), abs(p.z)) > 1.7) {
+    return 1.0;
+  }
+  let light_dir = sun_dir();
+  let inv = safe_inv_dir(light_dir);
+  let origin = vec3<f32>(p.x, FLOOR_Y + 2.0 / VIRTUAL_SIZE_F, p.z);
+  let span = cube_span(origin, inv);
+  let t0 = max(span.x, 0.0);
+  let t1 = span.y;
+  if (t0 >= t1) {
+    return 1.0;
+  }
+  // Short steps inside occupied bricks, and page skips through empty space,
+  // so a small puff still casts a readable shadow.
+  let step = 6.0 / VIRTUAL_SIZE_F;
+  var s = t0 + step * (0.35 + 0.4 * jitter);
+  var tau = 0.0;
+  let max_page = vec3<i32>(PAGE_RESOLUTION - 1);
+  for (var i = 0; i < 24; i++) {
+    if (s >= t1 || tau > 0.14) {
+      break;
+    }
+    let world = origin + light_dir * s;
+    let uvw = world + vec3<f32>(0.5);
+    if (any(uvw <= vec3<f32>(0.0)) || any(uvw >= vec3<f32>(1.0))) {
+      break;
+    }
+    let page = clamp(vec3<i32>(floor(uvw * PAGE_RESOLUTION_F)), vec3<i32>(0), max_page);
+    let brick_id = textureLoad(page_table, page, 0).r;
+    if (brick_id == EMPTY_BRICK) {
+      let s_exit = page_exit_t(origin, light_dir, inv, page);
+      s = max(s_exit, s) + step * 0.35;
+      continue;
+    }
+    let local_f = clamp((uvw * PAGE_RESOLUTION_F - vec3<f32>(page)) * 8.0, vec3<f32>(0.0), vec3<f32>(8.0));
+    let dens = max(textureSampleLevel(scalars_pool, linear_sampler, pool_uvw_in_brick(brick_id, local_f), 0.0).r, 0.0);
+    tau += dens * step;
+    s += step;
+  }
+  return exp(-tau * 42.0);
+}
+
+fn shade_floor(p: vec3<f32>, rd: vec3<f32>, t: f32, screen_h: f32, jitter: f32) -> vec3<f32> {
+  let sky = backdrop(rd);
+  let ground_dist = length(p.xz);
+  if (ground_dist > 36.0) {
+    return sky;
+  }
+  let fw = (t * 2.0 / max(screen_h, 1.0)) / max(abs(rd.y), 0.03);
+  let k = checkers(p.xz / FLOOR_TILE, fw / FLOOR_TILE);
+  let albedo = mix(vec3<f32>(0.175, 0.18, 0.19), vec3<f32>(0.50, 0.485, 0.46), k);
+  var col = albedo * mix(0.32, 1.0, floor_shadow(p, jitter));
+  let facing = smoothstep(0.0, 0.18, abs(rd.y));
+  let dist_fade = smoothstep(14.0, 32.0, ground_dist);
+  return mix(sky, col, facing * (1.0 - dist_fade));
+}
+
+// Closest approach of the ray (t > 0) to a segment. Returns (distance, t).
+fn ray_segment(ro: vec3<f32>, rd: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> vec2<f32> {
+  let ab = b - a;
+  let ao = ro - a;
+  let ab_ab = dot(ab, ab);
+  let rd_ab = dot(rd, ab);
+  let ao_rd = dot(ao, rd);
+  let ao_ab = dot(ao, ab);
+  let denom = ab_ab - rd_ab * rd_ab;
+  var u = 0.0;
+  if (abs(denom) > 1e-6) {
+    u = clamp((ao_ab - ao_rd * rd_ab) / denom, 0.0, 1.0);
+  } else {
+    u = clamp(ao_ab / max(ab_ab, 1e-8), 0.0, 1.0);
+  }
+  let t = dot(rd, a + ab * u - ro);
+  if (t <= 0.001) {
+    return vec2<f32>(1e9, -1.0);
+  }
+  return vec2<f32>(length(ro + rd * t - (a + ab * u)), t);
+}
+
+fn cover_from_dist(dist: f32, t: f32, screen_h: f32, radius_px: f32) -> vec2<f32> {
+  if (t <= 0.001) {
+    return vec2<f32>(0.0, 0.0);
+  }
+  let px = t * (2.0 / max(screen_h, 1.0));
+  if (dist > px * (radius_px + 1.6)) {
+    return vec2<f32>(0.0, 0.0);
+  }
+  let inner = 1.0 - smoothstep(px * 0.15, px * radius_px, dist);
+  let outer = 1.0 - smoothstep(px * radius_px, px * (radius_px + 1.05), dist);
+  return vec2<f32>(inner, outer);
+}
+
+// Eight corners of the virtual domain, each a small red joint with three short ticks
+// running inward along the box edges.
+fn corner_cover(ro: vec3<f32>, rd: vec3<f32>, screen_h: f32) -> vec2<f32> {
+  var cover = vec2<f32>(0.0, 0.0);
+  for (var i = 0u; i < 8u; i++) {
+    let sx = select(-1.0, 1.0, (i & 1u) != 0u);
+    let sy = select(-1.0, 1.0, (i & 2u) != 0u);
+    let sz = select(-1.0, 1.0, (i & 4u) != 0u);
+    let c = vec3<f32>(sx, sy, sz) * 0.5;
+    let to_c = c - ro;
+    let t_c = dot(to_c, rd);
+    if (t_c > 0.001) {
+      cover = max(cover, cover_from_dist(length(to_c - rd * t_c), t_c, screen_h, 2.5));
+    }
+    let ax = vec3<f32>(-sx * CORNER_TICK, 0.0, 0.0);
+    let ay = vec3<f32>(0.0, -sy * CORNER_TICK, 0.0);
+    let az = vec3<f32>(0.0, 0.0, -sz * CORNER_TICK);
+    let hx = ray_segment(ro, rd, c, c + ax);
+    let hy = ray_segment(ro, rd, c, c + ay);
+    let hz = ray_segment(ro, rd, c, c + az);
+    cover = max(cover, cover_from_dist(hx.x, hx.y, screen_h, 1.25));
+    cover = max(cover, cover_from_dist(hy.x, hy.y, screen_h, 1.25));
+    cover = max(cover, cover_from_dist(hz.x, hz.y, screen_h, 1.25));
+  }
+  return cover;
+}
+
 @compute @workgroup_size(8, 8)
 fn present(@builtin(global_invocation_id) id: vec3<u32>) {
   let screen_size = textureDimensions(screen);
@@ -237,9 +379,13 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
   let hit = cube_span(camera.pos, inv_dir);
   let t_near = max(hit.x, 0.0);
   let t_far = hit.y;
-  if (t_near >= t_far) {
-    textureStore(screen, vec2<i32>(id.xy), vec4<f32>(0.0, 0.0, 0.0, 1.0));
-    return;
+  let hits_volume = t_near < t_far;
+
+  var t_floor = 0.0;
+  var hits_floor = false;
+  if (ray_dir.y < -1e-5) {
+    t_floor = (FLOOR_Y - camera.pos.y) / ray_dir.y;
+    hits_floor = t_floor > 0.004 && t_floor < 80.0;
   }
 
   let max_page = vec3<i32>(PAGE_RESOLUTION - 1);
@@ -249,7 +395,7 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
   var transmittance = 1.0;
   var accum = vec3<f32>(0.0);
 
-  if (debug_view.smoke != 0u) {
+  if (debug_view.smoke != 0u && hits_volume) {
     let max_cell_iters = PAGE_RESOLUTION * 4;
     for (var cell_iter = 0; cell_iter < max_cell_iters; cell_iter++) {
       if (t >= t_far || transmittance < 0.008) {
@@ -327,11 +473,29 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
     }
   }
 
-  if (debug_view.wireframe != 0u) {
-    let w_alpha = wire_alpha(camera.pos, ray_dir, t_near, t_far, size.y);
-    if (w_alpha > 0.0) {
-      accum += vec3<f32>(0.62, 0.88, 1.0) * (w_alpha * mix(0.4, 1.0, transmittance));
+  let smoke_t = transmittance;
+  if (smoke_t > 0.012) {
+    if (hits_floor) {
+      let ground = camera.pos + ray_dir * t_floor;
+      accum += shade_floor(ground, ray_dir, t_floor, size.y, jitter) * smoke_t;
+    } else {
+      accum += backdrop(ray_dir) * smoke_t;
     }
+  }
+
+  if (debug_view.wireframe != 0u && hits_volume) {
+    let w_alpha = wire_alpha(camera.pos, ray_dir, t_near, t_far, size.y);
+    let cover = w_alpha * mix(0.5, 1.0, smoke_t);
+    accum = mix(accum, vec3<f32>(0.62, 0.88, 1.0), cover);
+  }
+
+  let mark = corner_cover(camera.pos, ray_dir, size.y);
+  let halo = clamp(mark.y - mark.x, 0.0, 1.0);
+  if (halo > 0.001) {
+    accum = mix(accum, accum * vec3<f32>(0.14, 0.02, 0.015), halo);
+  }
+  if (mark.x > 0.001) {
+    accum = mix(accum, vec3<f32>(0.98, 0.14, 0.09), mark.x);
   }
 
   textureStore(screen, vec2<i32>(id.xy), vec4<f32>(accum, 1.0));

@@ -2,7 +2,7 @@
 
 const DT: f32 = 0.5;
 const VELOCITY_DRAG: f32 = 0.992;
-const DISSIPATION: f32 = 0.065;
+const DISSIPATION: f32 = 0.025;
 const LINEAR_EVAPORATION: f32 = 0.0014;
 const MAX_ADVECT_SPEED: f32 = 14.5;
 
