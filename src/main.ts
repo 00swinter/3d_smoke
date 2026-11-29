@@ -15,12 +15,28 @@ const SMOOTH_STEPS = 4;
 const COARSE_STEPS = 20;
 // Matches DT in advect.wgsl. Forces and the noise clock advance by one fluid step per frame.
 const DT = 0.5;
-// Looping pulse. The window is wall-clock seconds. Radius is velocity voxels.
-const BURST_WINDOW = 0.15;
-const BURST_PERIOD = 2.4;
-const BURST_STRENGTH = 12;
 // Cursor stamps this many times its speed on the view plane. Above 1 throws past the brush.
 const INJECT_GAIN = 2;
+// Hue drifts at most this many turns per second, so the brush stays saturated
+// and only walks to a new color over several seconds.
+const HUE_VEL_MAX = 0.08;
+const INJECT_SATURATION = 0.92;
+
+const hsvToRgb = (hue: number, saturation: number, value: number): [number, number, number] => {
+  const wrapped = ((hue % 1) + 1) % 1;
+  const sector = wrapped * 6;
+  const index = Math.floor(sector) % 6;
+  const fraction = sector - Math.floor(sector);
+  const p = value * (1 - saturation);
+  const q = value * (1 - fraction * saturation);
+  const t = value * (1 - (1 - fraction) * saturation);
+  if (index === 0) return [value, t, p];
+  if (index === 1) return [q, value, p];
+  if (index === 2) return [p, value, t];
+  if (index === 3) return [p, q, value];
+  if (index === 4) return [t, p, value];
+  return [value, p, q];
+};
 
 const canvas = document.querySelector("canvas");
 const stats = document.querySelector("#stats");
@@ -174,7 +190,7 @@ try {
       format: "r32float",
       usage,
     });
-    // rgba32float scalars: r density, g temperature, b fuel.
+    // rgba32float scalars: r density, gba density * brush color.
     const created: Fields = {
       velocitySize,
       scalarSize,
@@ -241,12 +257,6 @@ try {
   // confinement, noise, time, dt, buoyancy, then three pads so the uniform stays 32 bytes.
   const turbulenceValue = new Float32Array(8);
   let simTime = 0;
-  let burstClock = 0;
-  window.addEventListener("keydown", (event) => {
-    if (event.key !== " ") return;
-    event.preventDefault();
-    burstClock = 0;
-  });
   const showTune = (input: HTMLInputElement, label: Element) => {
     label.textContent = Number(input.value).toFixed(2);
   };
@@ -258,12 +268,25 @@ try {
   buoyancyInput.addEventListener("input", () => showTune(buoyancyInput, buoyancyLabel));
 
   const emitterBuffer = device.createBuffer({
-    size: 48,
+    size: 64,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  // center.xyz, radius, vel_size.xyz, pad, inject.xyz, pad.
+  // center.xyz, radius, vel_size.xyz, painting, inject.xyz, pad, color.xyz.
   // center and radius are velocity voxels. inject is cursor velocity in voxels per time unit.
-  const emitterValue = new Float32Array(12);
+  const emitterValue = new Float32Array(16);
+  let injectHue = Math.random();
+  let injectHueVel = 0;
+  const writeInjectColor = (dt: number) => {
+    injectHueVel += (Math.random() * 2 - 1) * dt * 0.15;
+    injectHueVel *= Math.exp(-dt * 0.35);
+    injectHueVel = Math.min(HUE_VEL_MAX, Math.max(-HUE_VEL_MAX, injectHueVel));
+    injectHue = (injectHue + injectHueVel * dt + 1) % 1;
+    const [r, g, b] = hsvToRgb(injectHue, INJECT_SATURATION, 1);
+    emitterValue[12] = r;
+    emitterValue[13] = g;
+    emitterValue[14] = b;
+  };
+  writeInjectColor(0);
   let radiusFraction = 1 / 8;
   const writeEmitter = () => {
     device.queue.writeBuffer(emitterBuffer, 0, emitterValue);
@@ -363,13 +386,14 @@ try {
   let distance = 2.4;
   const pitchLimit = Math.PI / 2 - 0.02;
   canvas.style.touchAction = "none";
-  // Screen position of the brush. Left-drag orbits and keeps the last point in place.
+  // Screen position of the brush. Middle-drag orbits. Left-hold paints.
   let cursorU = 0.5;
   let cursorV = 0.5;
   let prevU = 0.5;
   let prevV = 0.5;
   let pointerSeen = false;
   let placeBrush = false;
+  let painting = false;
   let orbiting = false;
   const pointerUv = (event: PointerEvent) => {
     const rect = canvas.getBoundingClientRect();
@@ -379,13 +403,28 @@ try {
       v: (event.clientY - rect.top) / rect.height,
     };
   };
+  const placeAt = (event: PointerEvent) => {
+    const uv = pointerUv(event);
+    if (!uv) return;
+    cursorU = prevU = uv.u;
+    cursorV = prevV = uv.v;
+    pointerSeen = true;
+    placeBrush = true;
+  };
   canvas.addEventListener("pointerdown", (event) => {
+    if (event.button === 1) {
+      event.preventDefault();
+      orbiting = true;
+      canvas.setPointerCapture(event.pointerId);
+      return;
+    }
     if (event.button !== 0) return;
-    orbiting = true;
+    placeAt(event);
+    painting = true;
     canvas.setPointerCapture(event.pointerId);
   });
   canvas.addEventListener("pointermove", (event) => {
-    if ((event.buttons & 1) !== 0) {
+    if ((event.buttons & 4) !== 0) {
       yaw -= event.movementX * 0.005;
       pitch = Math.min(pitchLimit, Math.max(-pitchLimit, pitch + event.movementY * 0.005));
       return;
@@ -402,10 +441,14 @@ try {
     cursorU = uv.u;
     cursorV = uv.v;
   });
-  // Drop the orbit gesture. Otherwise the next hover treats the whole drag as a fling.
+  // Drop the gesture. Otherwise the next hover treats the whole drag as a fling.
   const releasePointer = (event: PointerEvent) => {
+    if (event.button === 1) {
+      orbiting = false;
+      return;
+    }
     if (event.button !== 0) return;
-    orbiting = false;
+    painting = false;
     placeBrush = false;
     const uv = pointerUv(event);
     if (!uv) return;
@@ -415,6 +458,9 @@ try {
   };
   canvas.addEventListener("pointerup", releasePointer);
   canvas.addEventListener("pointercancel", releasePointer);
+  canvas.addEventListener("auxclick", (event) => {
+    if (event.button === 1) event.preventDefault();
+  });
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
     distance = Math.min(8, Math.max(0.75, distance * Math.exp(event.deltaY * 0.001)));
@@ -498,7 +544,7 @@ try {
   };
   const writeCursorEmitter = () => {
     const grid = fields.velocitySize;
-    if (orbiting || !pointerSeen) {
+    if (orbiting || !painting) {
       emitterValue[8] = 0;
       emitterValue[9] = 0;
       emitterValue[10] = 0;
@@ -550,15 +596,12 @@ try {
       canvas.height = height;
     }
 
+    const wallDt = Math.min(0.05, (performance.now() - last) / 1000);
+    writeInjectColor(wallDt);
     writeCamera();
     writeCursorEmitter();
-    const wallDt = Math.min(0.05, (performance.now() - last) / 1000);
-    burstClock += wallDt;
-    const bursting = burstClock % BURST_PERIOD < BURST_WINDOW;
-    const burstRadius = Math.max(2, Math.round(velocitySize * 5 / 128));
-    emitterValue[3] = bursting ? burstRadius : Number(radiusInput.value);
-    emitterValue[7] = bursting ? 1 : 0;
-    emitterValue[11] = BURST_STRENGTH;
+    emitterValue[3] = Number(radiusInput.value);
+    emitterValue[7] = painting && !orbiting ? 1 : 0;
     writeEmitter();
 
     const encoder = device.createCommandEncoder();

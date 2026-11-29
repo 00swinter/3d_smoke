@@ -4,7 +4,6 @@ const MAX_STEPS = 448;
 const SHADOW_STEPS = 8;
 const SHADOW_STEP = 1.0 / 16.0;
 const SHADOW_SIGMA = 32.0;
-const SMOKE_ALBEDO = vec3(0.86, 0.88, 0.9);
 const LIGHT_COLOR = vec3(1.0, 0.94, 0.86);
 const AMBIENT_COLOR = vec3(0.02, 0.025, 0.04);
 
@@ -85,10 +84,13 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let world = camera.pos + ray_dir * t;
     let uvw = world + vec3(0.5);
-    let density = textureSampleLevel(density_in, linear_sampler, uvw, 0.0).r;
+    let voxel = textureSampleLevel(density_in, linear_sampler, uvw, 0.0);
+    let density = voxel.r;
     let step_transmittance = exp(-density * SIGMA * step_size);
     if (density > 0.001) {
-      let scattering = SMOKE_ALBEDO * (LIGHT_COLOR * light_transmittance(world) + AMBIENT_COLOR);
+      // gba is density * color, so the ratio is the brush hue after filtering.
+      let albedo = clamp(voxel.gba / density, vec3(0.0), vec3(1.0));
+      let scattering = albedo * (LIGHT_COLOR * light_transmittance(world) + AMBIENT_COLOR);
       accum += transmittance * (1.0 - step_transmittance) * scattering;
     }
     transmittance *= step_transmittance;

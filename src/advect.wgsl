@@ -50,7 +50,7 @@ fn sample_bounds4(tex: texture_3d<f32>, pos: vec3<f32>) -> Bounds4 {
   );
 }
 
-// MacCormack on density, temperature, and fuel. Overshoot on a channel falls back to that channel's semi-Lagrangian value.
+// MacCormack on density and premultiplied color. Overshoot on a channel falls back to that channel's semi-Lagrangian value.
 fn correct_scalars(src: texture_3d<f32>, hat: texture_3d<f32>, pos: vec3<f32>, vel: vec3<f32>) -> vec4<f32> {
   let coord = vec3<i32>(pos);
   let predicted = textureLoad(hat, coord, 0);
@@ -125,7 +125,7 @@ fn advect_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(10) var mac_scalar_write: texture_storage_3d<rgba32float, write>;
 
 // Corrector. Scalars use MacCormack. Velocity was already written by advect_velocity.
-const DISSIPATION = 0.095; // Increase to fade smoke faster (e.g. 0.005 = slow, 0.03 = fast)
+const DISSIPATION = 0.0095; // Increase to fade smoke faster (e.g. 0.005 = slow, 0.03 = fast)
 
 @compute @workgroup_size(4, 4, 4)
 fn maccormack(@builtin(global_invocation_id) id: vec3<u32>) {
@@ -143,6 +143,7 @@ fn maccormack(@builtin(global_invocation_id) id: vec3<u32>) {
   }
 
   var advected = correct_scalars(mac_scalar_read, mac_scalar_hat, pos, vel);
-  advected.x *= exp(-DISSIPATION * DT);
+  // Fade density and premultiplied color together so the hue stays put as the smoke thins.
+  advected *= exp(-DISSIPATION * DT);
   textureStore(mac_scalar_write, vec3<i32>(id), advected);
 }
