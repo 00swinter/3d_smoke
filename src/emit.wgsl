@@ -1,3 +1,19 @@
+struct SparseInfo {
+  enabled: u32,
+}
+
+@group(1) @binding(0) var<storage, read> brick_origins: array<u32>;
+@group(1) @binding(1) var<uniform> sparse_info: SparseInfo;
+
+fn sparse_id(global_id: vec3<u32>, local_id: vec3<u32>, workgroup_id: vec3<u32>) -> vec3<u32> {
+  if (sparse_info.enabled == 0u || workgroup_id.x >= arrayLength(&brick_origins)) {
+    return global_id;
+  }
+  let packed = brick_origins[workgroup_id.x];
+  let origin = vec3<u32>(packed & 0x3FFu, (packed >> 10u) & 0x3FFu, (packed >> 20u) & 0x3FFu);
+  return origin + vec3<u32>(local_id.x, local_id.y, local_id.z + workgroup_id.y * 4u);
+}
+
 struct Emitter {
   center: vec3<f32>,
   radius: f32,
@@ -18,7 +34,7 @@ const BRUSH_SIGMA = 0.36;
 const BRUSH_FLOOR = 0.02;
 // Fraction of the cursor velocity added on top of the flow. The rest of the
 // cell's velocity is left alone.
-const VELOCITY_PUSH = 5;
+const VELOCITY_PUSH = 1.5;
 
 // 1 at the cursor, falling off as a Gaussian, 0 outside the brush radius.
 fn brush_weight(id: vec3<u32>, size: vec3<f32>, center: vec3<f32>, radius: f32, vel_size: vec3<f32>) -> f32 {
@@ -32,13 +48,18 @@ fn brush_weight(id: vec3<u32>, size: vec3<f32>, center: vec3<f32>, radius: f32, 
   return exp(-0.5 * dist * dist / (sigma * sigma));
 }
 
-@group(0) @binding(0) var scalars_out: texture_storage_3d<rgba32float, write>;
+@group(0) @binding(0) var scalars_out: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(1) var<uniform> emitter: Emitter;
 @group(0) @binding(2) var scalars_in: texture_3d<f32>;
 
 // Adds a Gaussian dose on top of the advected scalars. r = density, gba = density * color.
-@compute @workgroup_size(4, 4, 4)
-fn emit_scalar(@builtin(global_invocation_id) id: vec3<u32>) {
+@compute @workgroup_size(8, 8, 4)
+fn emit_scalar(
+  @builtin(global_invocation_id) global_id: vec3<u32>,
+  @builtin(local_invocation_id) local_id: vec3<u32>,
+  @builtin(workgroup_id) workgroup_id: vec3<u32>,
+) {
+  let id = sparse_id(global_id, local_id, workgroup_id);
   let size_u = textureDimensions(scalars_out);
   if (any(id >= size_u)) {
     return;
@@ -57,13 +78,18 @@ fn emit_scalar(@builtin(global_invocation_id) id: vec3<u32>) {
   textureStore(scalars_out, coord, next);
 }
 
-@group(0) @binding(3) var velocity_out: texture_storage_3d<rgba32float, write>;
+@group(0) @binding(3) var velocity_out: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(4) var<uniform> velocity_emitter: Emitter;
 @group(0) @binding(5) var velocity_in: texture_3d<f32>;
 
 // Adds a push along the cursor motion. A still cursor leaves every cell alone.
-@compute @workgroup_size(4, 4, 4)
-fn emit_velocity(@builtin(global_invocation_id) id: vec3<u32>) {
+@compute @workgroup_size(8, 8, 4)
+fn emit_velocity(
+  @builtin(global_invocation_id) global_id: vec3<u32>,
+  @builtin(local_invocation_id) local_id: vec3<u32>,
+  @builtin(workgroup_id) workgroup_id: vec3<u32>,
+) {
+  let id = sparse_id(global_id, local_id, workgroup_id);
   let size_u = textureDimensions(velocity_out);
   if (any(id >= size_u)) {
     return;

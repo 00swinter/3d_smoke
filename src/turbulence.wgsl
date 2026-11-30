@@ -1,3 +1,19 @@
+struct SparseInfo {
+  enabled: u32,
+}
+
+@group(1) @binding(0) var<storage, read> brick_origins: array<u32>;
+@group(1) @binding(1) var<uniform> sparse_info: SparseInfo;
+
+fn sparse_id(global_id: vec3<u32>, local_id: vec3<u32>, workgroup_id: vec3<u32>) -> vec3<u32> {
+  if (sparse_info.enabled == 0u || workgroup_id.x >= arrayLength(&brick_origins)) {
+    return global_id;
+  }
+  let packed = brick_origins[workgroup_id.x];
+  let origin = vec3<u32>(packed & 0x3FFu, (packed >> 10u) & 0x3FFu, (packed >> 20u) & 0x3FFu);
+  return origin + vec3<u32>(local_id.x, local_id.y, local_id.z + workgroup_id.y * 4u);
+}
+
 struct Turbulence {
   confinement: f32,
   noise: f32,
@@ -75,7 +91,7 @@ fn curl_noise(pos: vec3<f32>, time: f32) -> vec3<f32> {
 }
 
 @group(0) @binding(0) var velocity_in: texture_3d<f32>;
-@group(0) @binding(1) var vorticity_out: texture_storage_3d<rgba32float, write>;
+@group(0) @binding(1) var vorticity_out: texture_storage_3d<rgba16float, write>;
 
 fn velocity_at(coord: vec3<i32>, size: vec3<i32>) -> vec3<f32> {
   if (any(coord < vec3<i32>(0)) || any(coord >= size)) {
@@ -85,8 +101,13 @@ fn velocity_at(coord: vec3<i32>, size: vec3<i32>) -> vec3<f32> {
 }
 
 // ω = curl(v). Central difference, solid walls outside the grid.
-@compute @workgroup_size(4, 4, 4)
-fn vorticity(@builtin(global_invocation_id) id: vec3<u32>) {
+@compute @workgroup_size(8, 8, 4)
+fn vorticity(
+  @builtin(global_invocation_id) global_id: vec3<u32>,
+  @builtin(local_invocation_id) local_id: vec3<u32>,
+  @builtin(workgroup_id) workgroup_id: vec3<u32>,
+) {
+  let id = sparse_id(global_id, local_id, workgroup_id);
   let size = vec3<i32>(textureDimensions(velocity_in));
   let c = vec3<i32>(id);
   if (any(c >= size)) {
@@ -110,7 +131,7 @@ fn vorticity(@builtin(global_invocation_id) id: vec3<u32>) {
 @group(0) @binding(0) var confine_velocity: texture_3d<f32>;
 @group(0) @binding(1) var vorticity_in: texture_3d<f32>;
 @group(0) @binding(2) var density_in: texture_3d<f32>;
-@group(0) @binding(3) var velocity_out: texture_storage_3d<rgba32float, write>;
+@group(0) @binding(3) var velocity_out: texture_storage_3d<rgba16float, write>;
 @group(0) @binding(4) var<uniform> turbulence: Turbulence;
 @group(0) @binding(5) var density_sampler: sampler;
 
@@ -138,11 +159,29 @@ fn confine_force(c: vec3<i32>, size: vec3<i32>) -> vec3<f32> {
   return cross(eta / eta_len, omega);
 }
 
+// Central difference of density in texel units. A sharp 0-to-1 edge is about 1.
+fn density_edge(uvw: vec3<f32>) -> f32 {
+  let texel = 1.0 / vec3<f32>(textureDimensions(density_in));
+  let dx = textureSampleLevel(density_in, density_sampler, uvw + vec3(texel.x, 0.0, 0.0), 0.0).r
+    - textureSampleLevel(density_in, density_sampler, uvw - vec3(texel.x, 0.0, 0.0), 0.0).r;
+  let dy = textureSampleLevel(density_in, density_sampler, uvw + vec3(0.0, texel.y, 0.0), 0.0).r
+    - textureSampleLevel(density_in, density_sampler, uvw - vec3(0.0, texel.y, 0.0), 0.0).r;
+  let dz = textureSampleLevel(density_in, density_sampler, uvw + vec3(0.0, 0.0, texel.z), 0.0).r
+    - textureSampleLevel(density_in, density_sampler, uvw - vec3(0.0, 0.0, texel.z), 0.0).r;
+  return length(vec3(dx, dy, dz));
+}
+
 // Between advection and projection. Confinement sharpens spin the semi-Lagrangian
 // step smoothed out. Curl noise adds divergence-free eddies at the voxel scale.
+// Curl is masked by |grad(density)| so the wisps sit on the surface, not the core.
 // Both are masked to the smoke, and the emitter overwrites the source afterward.
-@compute @workgroup_size(4, 4, 4)
-fn confine(@builtin(global_invocation_id) id: vec3<u32>) {
+@compute @workgroup_size(8, 8, 4)
+fn confine(
+  @builtin(global_invocation_id) global_id: vec3<u32>,
+  @builtin(local_invocation_id) local_id: vec3<u32>,
+  @builtin(workgroup_id) workgroup_id: vec3<u32>,
+) {
+  let id = sparse_id(global_id, local_id, workgroup_id);
   let size_u = textureDimensions(confine_velocity);
   let size = vec3<i32>(size_u);
   let c = vec3<i32>(id);
@@ -159,6 +198,7 @@ fn confine(@builtin(global_invocation_id) id: vec3<u32>) {
   force.y += turbulence.buoyancy * density;
   if (turbulence.noise > 0.0) {
     var kick = turbulence.noise * curl_noise(vec3<f32>(id), turbulence.time);
+    kick *= density_edge(uvw);
     let kick_len = length(kick);
     if (kick_len > 1.25) {
       kick *= 1.25 / kick_len;

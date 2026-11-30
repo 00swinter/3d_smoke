@@ -1,5 +1,6 @@
 import advectShader from "./advect.wgsl?raw";
 import boundaryShader from "./boundary.wgsl?raw";
+import bricksShader from "./bricks.wgsl?raw";
 import clearShader from "./clear.wgsl?raw";
 import divergenceShader from "./divergence.wgsl?raw";
 import emitShader from "./emit.wgsl?raw";
@@ -9,6 +10,8 @@ import presentShader from "./present.wgsl?raw";
 import prolongateShader from "./prolongate.wgsl?raw";
 import residualShader from "./residual.wgsl?raw";
 import restrictShader from "./restrict.wgsl?raw";
+import shadowShader from "./shadow.wgsl?raw";
+import temporalShader from "./temporal.wgsl?raw";
 import turbulenceShader from "./turbulence.wgsl?raw";
 
 const SMOOTH_STEPS = 4;
@@ -23,6 +26,8 @@ const DOSE_CAP = 1.25;
 // One full trip around the hue wheel every half second.
 const HUE_TURNS_PER_SEC = 0.8;
 const INJECT_SATURATION = 0.92;
+// History weight for the temporal upsample. 0 on the first frame after a resize.
+const HISTORY_MIX = 0.85;
 
 const hsvToRgb = (hue: number, saturation: number, value: number): [number, number, number] => {
   const wrapped = ((hue % 1) + 1) % 1;
@@ -70,20 +75,97 @@ window.addEventListener("keydown", (event) => {
   showMode();
 });
 
-type GridPair = { read: GPUTexture; write: GPUTexture };
-type Level = { size: number; pressure: GridPair; rhs: GPUTexture };
+type Slot = 0 | 1;
+const flip = (slot: Slot): Slot => slot === 0 ? 1 : 0;
+
+type Tex = { texture: GPUTexture; view: GPUTextureView };
+type Cleared = Tex & { clear: GPUBindGroup };
+type Pair = { readIndex: Slot; items: [Cleared, Cleared] };
+type CoarseLevel = {
+  size: number;
+  pressure: Pair;
+  rhs: Tex;
+  jacobi: [GPUBindGroup, GPUBindGroup];
+  residual: [GPUBindGroup, GPUBindGroup];
+};
+type Link = {
+  restrict: [GPUBindGroup, GPUBindGroup];
+  prolongate: [[GPUBindGroup, GPUBindGroup], [GPUBindGroup, GPUBindGroup]];
+};
+type BrickSet = {
+  dim: number;
+  count: number;
+  mask: GPUBuffer;
+  dilated: GPUBuffer;
+  list: GPUBuffer;
+  counter: GPUBuffer;
+  indirect: GPUBuffer;
+  params: GPUBuffer;
+  mark: [GPUBindGroup, GPUBindGroup];
+  dilate: GPUBindGroup;
+  compact: GPUBindGroup;
+  indirectGroup: GPUBindGroup;
+};
+type Fields = {
+  velocitySize: number;
+  scalarSize: number;
+  shadowSize: number;
+  occDim: number;
+  textures: GPUTexture[];
+  buffers: GPUBuffer[];
+  scalars: Pair;
+  velocity: Pair;
+  pressure: Pair;
+  scalarHat: Cleared;
+  velocityHat: Cleared;
+  shadow: Tex;
+  shadowGroup: [GPUBindGroup, GPUBindGroup];
+  coarse: CoarseLevel[];
+  links: Link[];
+  scalarBricks: BrickSet;
+  velocityBricks: BrickSet;
+  occupancy: { source: GPUBuffer; dilated: GPUBuffer; dilate: GPUBindGroup };
+  advectScalar: [[GPUBindGroup, GPUBindGroup], [GPUBindGroup, GPUBindGroup]];
+  advectVelocity: [GPUBindGroup, GPUBindGroup];
+  maccormack: [[GPUBindGroup, GPUBindGroup], [GPUBindGroup, GPUBindGroup]];
+  vorticity: [GPUBindGroup, GPUBindGroup];
+  confine: [[GPUBindGroup, GPUBindGroup], [GPUBindGroup, GPUBindGroup]];
+  emitScalar: [GPUBindGroup, GPUBindGroup];
+  emitVelocity: [GPUBindGroup, GPUBindGroup];
+  boundary: [GPUBindGroup, GPUBindGroup];
+  divergence: [GPUBindGroup, GPUBindGroup];
+  subtract: [[GPUBindGroup, GPUBindGroup], [GPUBindGroup, GPUBindGroup]];
+  jacobiFine: [[GPUBindGroup, GPUBindGroup], [GPUBindGroup, GPUBindGroup]];
+  residualFine: [[GPUBindGroup, GPUBindGroup], [GPUBindGroup, GPUBindGroup]];
+  group1: {
+    advectScalar: GPUBindGroup;
+    advectVelocity: GPUBindGroup;
+    maccormack: GPUBindGroup;
+    vorticity: GPUBindGroup;
+    confine: GPUBindGroup;
+    emitScalar: GPUBindGroup;
+    emitVelocity: GPUBindGroup;
+    boundary: GPUBindGroup;
+    divergence: GPUBindGroup;
+    subtract: GPUBindGroup;
+    jacobi: GPUBindGroup;
+  };
+};
 
 try {
   const adapter = await navigator.gpu?.requestAdapter();
   if (!adapter) throw new Error("WebGPU is not available.");
-  if (!adapter.features.has("float32-filterable")) {
-    throw new Error("float32-filterable is not available.");
-  }
-  const device = await adapter.requestDevice({
-    requiredFeatures: ["float32-filterable"],
-  });
+  const device = await adapter.requestDevice();
   if (!device) throw new Error("WebGPU is not available.");
-  device.addEventListener("uncapturederror", (event) => console.error(event.error));
+  const limits = device.limits;
+  if (limits.maxComputeInvocationsPerWorkgroup < 256 || limits.maxComputeWorkgroupSizeX < 8 || limits.maxComputeWorkgroupSizeY < 8 || limits.maxComputeWorkgroupSizeZ < 4) {
+    throw new Error("This GPU cannot run compute workgroups of 8×8×4.");
+  }
+  device.addEventListener("uncapturederror", (event) => {
+    const error = event.error as GPUError;
+    console.error(error);
+    if (!resolutionError.textContent) resolutionError.textContent = error.message;
+  });
 
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("Could not create a WebGPU context.");
@@ -94,159 +176,395 @@ try {
     usage: GPUTextureUsage.STORAGE_BINDING,
   });
 
-  type Fields = {
-    velocitySize: number;
-    scalarSize: number;
-    scalars: GridPair;
-    velocity: GridPair;
-    pressure: GridPair;
-    divergenceGrid: GPUTexture;
-    scalarHat: GPUTexture;
-    velocityHat: GPUTexture;
-    coarse: Level[];
+  const swap = (pair: Pair) => {
+    pair.readIndex = flip(pair.readIndex);
   };
 
-  const swap = (pair: GridPair) => {
-    const previous = pair.read;
-    pair.read = pair.write;
-    pair.write = previous;
-  };
-
-  const shader = async (code: string, entryPoint: string) => {
-    const module = device.createShaderModule({ label: entryPoint, code });
+  const compile = async (code: string, label: string) => {
+    const module = device.createShaderModule({ label, code });
     const info = await module.getCompilationInfo();
     const errors = info.messages.filter((message) => message.type === "error");
     if (errors.length > 0) {
-      throw new Error(errors.map((message) => `${entryPoint}: ${message.lineNum}:${message.linePos} ${message.message}`).join("\n"));
+      throw new Error(errors.map((message) => `${label}: ${message.lineNum}:${message.linePos} ${message.message}`).join("\n"));
     }
-    return device.createComputePipeline({
-      label: entryPoint,
-      layout: "auto",
-      compute: { module, entryPoint },
-    });
+    for (const message of info.messages) {
+      if (message.type === "warning") console.warn(`${label}: ${message.lineNum}:${message.linePos} ${message.message}`);
+    }
+    return module;
   };
-  const bind = (pipeline: GPUComputePipeline, resources: GPUBindingResource[], firstBinding = 0) => device.createBindGroup({
-    layout: pipeline.getBindGroupLayout(0),
-    entries: resources.map((resource, index) => ({ binding: firstBinding + index, resource })),
+  const pipeline = (module: GPUShaderModule, entryPoint: string, label = entryPoint, constants?: Record<string, number>) =>
+    device.createComputePipeline({
+      label,
+      layout: "auto",
+      compute: constants ? { module, entryPoint, constants } : { module, entryPoint },
+    });
+  const bindGroup = (pipe: GPUComputePipeline, entries: GPUBindGroupEntry[], index = 0) => device.createBindGroup({
+    label: pipe.label,
+    layout: pipe.getBindGroupLayout(index),
+    entries,
   });
-  const dispatch = (encoder: GPUCommandEncoder, pipeline: GPUComputePipeline, resources: GPUBindingResource[], size: number, firstBinding = 0) => {
+  const pairGroup = (build: (slot: Slot) => GPUBindGroup): [GPUBindGroup, GPUBindGroup] => [build(0), build(1)];
+  const gridGroup = (build: (a: Slot, b: Slot) => GPUBindGroup): [[GPUBindGroup, GPUBindGroup], [GPUBindGroup, GPUBindGroup]] => [
+    [build(0, 0), build(0, 1)],
+    [build(1, 0), build(1, 1)],
+  ];
+
+  const run = (encoder: GPUCommandEncoder, pipe: GPUComputePipeline, group0: GPUBindGroup, size: number, group1?: GPUBindGroup) => {
     const pass = encoder.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, bind(pipeline, resources, firstBinding));
-    const n = Math.ceil(size / 4);
-    pass.dispatchWorkgroups(n, n, n);
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group0);
+    if (group1) pass.setBindGroup(1, group1);
+    pass.dispatchWorkgroups(Math.ceil(size / 8), Math.ceil(size / 8), Math.ceil(size / 4));
     pass.end();
   };
-  // Swap after every write, so `read` is the buffer just written for any iteration count.
-  const smooth = (encoder: GPUCommandEncoder, level: Level, iterations: number) => {
-    for (let iteration = 0; iteration < iterations; iteration++) {
-      dispatch(encoder, jacobi, [
-        level.pressure.read.createView(),
-        level.rhs.createView(),
-        level.pressure.write.createView(),
-      ], level.size);
-      swap(level.pressure);
-    }
+  const runIndirect = (encoder: GPUCommandEncoder, pipe: GPUComputePipeline, group0: GPUBindGroup, group1: GPUBindGroup, indirect: GPUBuffer) => {
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group0);
+    pass.setBindGroup(1, group1);
+    pass.dispatchWorkgroupsIndirect(indirect, 0);
+    pass.end();
+  };
+  const runCount = (encoder: GPUCommandEncoder, pipe: GPUComputePipeline, group0: GPUBindGroup, count: number, width = 64) => {
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipe);
+    pass.setBindGroup(0, group0);
+    pass.dispatchWorkgroups(Math.ceil(count / width));
+    pass.end();
   };
 
-  const clearScalar = await shader(clearShader, "clear_scalar");
-  const clearVector = await shader(clearShader, "clear_vector");
-  const advectScalar = await shader(advectShader, "advect_scalar");
-  const advectVelocity = await shader(advectShader, "advect_velocity");
-  const maccormack = await shader(advectShader, "maccormack");
-  const emitScalar = await shader(emitShader, "emit_scalar");
-  const emitVelocity = await shader(emitShader, "emit_velocity");
-  const divergence = await shader(divergenceShader, "divergence");
-  const jacobi = await shader(jacobiShader, "jacobi");
-  const residual = await shader(residualShader, "residual");
-  const restrict = await shader(restrictShader, "coarsen");
-  const prolongate = await shader(prolongateShader, "prolongate");
-  const subtract = await shader(gradientShader, "subtract");
-  const boundary = await shader(boundaryShader, "boundary");
-  const vorticity = await shader(turbulenceShader, "vorticity");
-  const confine = await shader(turbulenceShader, "confine");
-  const present = await shader(presentShader, "present");
+  const clearModule = await compile(clearShader, "clear");
+  const clearVector = pipeline(clearModule, "clear_vector");
+  const advectModule = await compile(advectShader, "advect");
+  const advectScalar = pipeline(advectModule, "advect_scalar");
+  const advectVelocity = pipeline(advectModule, "advect_velocity");
+  const maccormack = pipeline(advectModule, "maccormack");
+  const emitModule = await compile(emitShader, "emit");
+  const emitScalar = pipeline(emitModule, "emit_scalar");
+  const emitVelocity = pipeline(emitModule, "emit_velocity");
+  const divergence = pipeline(await compile(divergenceShader, "divergence"), "divergence");
+  const jacobiModule = await compile(jacobiShader, "jacobi");
+  const jacobiFine = pipeline(jacobiModule, "jacobi", "jacobi fine", { RHS_ALPHA: 1 });
+  const jacobiCoarse = pipeline(jacobiModule, "jacobi", "jacobi coarse", { RHS_ALPHA: 0 });
+  const residualModule = await compile(residualShader, "residual");
+  const residualFine = pipeline(residualModule, "residual", "residual fine", { RHS_ALPHA: 1 });
+  const residualCoarse = pipeline(residualModule, "residual", "residual coarse", { RHS_ALPHA: 0 });
+  const restrict = pipeline(await compile(restrictShader, "restrict"), "coarsen");
+  const prolongate = pipeline(await compile(prolongateShader, "prolongate"), "prolongate");
+  const subtract = pipeline(await compile(gradientShader, "gradient"), "subtract");
+  const boundary = pipeline(await compile(boundaryShader, "boundary"), "boundary");
+  const turbulenceModule = await compile(turbulenceShader, "turbulence");
+  const vorticity = pipeline(turbulenceModule, "vorticity");
+  const confine = pipeline(turbulenceModule, "confine");
+  const present = pipeline(await compile(presentShader, "present"), "present");
+  const temporal = pipeline(await compile(temporalShader, "temporal"), "temporal");
+  const shadow = pipeline(await compile(shadowShader, "shadow"), "shadow");
+  const brickModule = await compile(bricksShader, "bricks");
+  const markScalar = pipeline(brickModule, "mark_scalar");
+  const markVelocity = pipeline(brickModule, "mark_velocity");
+  const dilateBricks = pipeline(brickModule, "dilate");
+  const compactBricks = pipeline(brickModule, "compact");
+  const writeIndirect = pipeline(brickModule, "write_indirect");
+  const dilateOccupancy = pipeline(brickModule, "dilate_occupancy");
+
+  const stored = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
+  const pressureUsage = stored | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
+
+  const denseInfo = device.createBuffer({ label: "dense dispatch", size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  const sparseInfo = device.createBuffer({ label: "sparse dispatch", size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  device.queue.writeBuffer(denseInfo, 0, new Uint32Array([0, 0, 0, 0]));
+  device.queue.writeBuffer(sparseInfo, 0, new Uint32Array([1, 0, 0, 0]));
+  const dummyBricks = device.createBuffer({ label: "dense bricks", size: 256, usage: GPUBufferUsage.STORAGE });
+  const bindSparse = (pipe: GPUComputePipeline, bricks: GPUBuffer, info: GPUBuffer) => bindGroup(pipe, [
+    { binding: 0, resource: { buffer: bricks } },
+    { binding: 1, resource: { buffer: info } },
+  ], 1);
+  const jacobiCoarse1 = bindSparse(jacobiCoarse, dummyBricks, denseInfo);
+  const residualFine1 = bindSparse(residualFine, dummyBricks, denseInfo);
+  const residualCoarse1 = bindSparse(residualCoarse, dummyBricks, denseInfo);
+
+  const linearSampler = device.createSampler({
+    label: "linear",
+    magFilter: "linear",
+    minFilter: "linear",
+    mipmapFilter: "nearest",
+    addressModeU: "clamp-to-edge",
+    addressModeV: "clamp-to-edge",
+    addressModeW: "clamp-to-edge",
+  });
 
   const makeFields = (velocitySize: number, scalarSize: number): Fields => {
-    const usage = GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING;
-    const makePair = (label: string, format: GPUTextureFormat, size: number): GridPair => ({
-      read: device.createTexture({
-        label: `${label} read`,
-        size: [size, size, size],
-        dimension: "3d",
-        format,
-        usage,
-      }),
-      write: device.createTexture({
-        label: `${label} write`,
-        size: [size, size, size],
-        dimension: "3d",
-        format,
-        usage,
-      }),
+    if (velocitySize % 32 !== 0 || scalarSize % 32 !== 0) {
+      throw new Error("Grid sizes must be multiples of 32.");
+    }
+    const textures: GPUTexture[] = [];
+    const buffers: GPUBuffer[] = [];
+    const makeTex = (label: string, format: GPUTextureFormat, size: number, usage: number): Tex => {
+      const texture = device.createTexture({ label, size: [size, size, size], dimension: "3d", format, usage });
+      textures.push(texture);
+      return { texture, view: texture.createView() };
+    };
+    const makeCleared = (label: string, format: GPUTextureFormat, size: number, usage: number): Cleared => {
+      const tex = makeTex(label, format, size, usage);
+      return { ...tex, clear: bindGroup(clearVector, [{ binding: 0, resource: tex.view }]) };
+    };
+    const makePair = (label: string, format: GPUTextureFormat, size: number, usage: number): Pair => ({
+      readIndex: 0,
+      items: [
+        makeCleared(`${label} 0`, format, size, usage),
+        makeCleared(`${label} 1`, format, size, usage),
+      ],
     });
-    const scalar = (label: string, size: number) => device.createTexture({
-      label,
-      size: [size, size, size],
-      dimension: "3d",
-      format: "r32float",
-      usage,
+    const makeStorage = (label: string, size: number, usage: number) => {
+      const buffer = device.createBuffer({ label, size, usage });
+      buffers.push(buffer);
+      return buffer;
+    };
+
+    const scalars = makePair("scalars", "rgba16float", scalarSize, stored);
+    const velocity = makePair("velocity", "rgba16float", velocitySize, stored);
+    const pressure = makePair("pressure", "rgba16float", velocitySize, pressureUsage);
+    const scalarHat = makeCleared("scalar hat", "rgba16float", scalarSize, stored);
+    const velocityHat = makeCleared("velocity hat", "rgba16float", velocitySize, stored);
+    const shadowSize = Math.max(1, scalarSize >> 1);
+    const shadowTex = makeTex("shadow", "rgba16float", shadowSize, stored);
+    const coarse: CoarseLevel[] = [1, 2, 3].map((shift) => {
+      const size = velocitySize >> shift;
+      const levelPressure = makePair(`pressure ${size}`, "rgba16float", size, pressureUsage);
+      const rhs = makeTex(`rhs ${size}`, "r32float", size, stored);
+      return {
+        size,
+        pressure: levelPressure,
+        rhs,
+        jacobi: pairGroup((slot) => bindGroup(jacobiCoarse, [
+          { binding: 0, resource: levelPressure.items[slot].view },
+          { binding: 1, resource: rhs.view },
+          { binding: 2, resource: levelPressure.items[flip(slot)].view },
+        ])),
+        residual: pairGroup((slot) => bindGroup(residualCoarse, [
+          { binding: 0, resource: levelPressure.items[slot].view },
+          { binding: 1, resource: rhs.view },
+          { binding: 2, resource: levelPressure.items[flip(slot)].view },
+        ])),
+      };
     });
-    // rgba32float scalars: r density, gba density * brush color.
+
+    const makeLink = (finer: Pair, coarser: CoarseLevel): Link => ({
+      restrict: pairGroup((slot) => bindGroup(restrict, [
+        { binding: 0, resource: finer.items[flip(slot)].view },
+        { binding: 1, resource: coarser.rhs.view },
+      ])),
+      prolongate: gridGroup((fineRead, coarseRead) => bindGroup(prolongate, [
+        { binding: 0, resource: finer.items[fineRead].view },
+        { binding: 1, resource: coarser.pressure.items[coarseRead].view },
+        { binding: 2, resource: finer.items[flip(fineRead)].view },
+        { binding: 3, resource: linearSampler },
+      ])),
+    });
+    const links = [
+      makeLink(pressure, coarse[0]),
+      makeLink(coarse[0].pressure, coarse[1]),
+      makeLink(coarse[1].pressure, coarse[2]),
+    ];
+
+    const makeBricks = (label: string, gridSize: number) => {
+      const dim = gridSize >> 3;
+      const count = dim * dim * dim;
+      return {
+        dim,
+        count,
+        mask: makeStorage(`${label} mask`, count * 4, GPUBufferUsage.STORAGE),
+        dilated: makeStorage(`${label} dilated`, count * 4, GPUBufferUsage.STORAGE),
+        list: makeStorage(`${label} list`, count * 4, GPUBufferUsage.STORAGE),
+        counter: makeStorage(`${label} counter`, 16, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
+        indirect: makeStorage(`${label} indirect`, 256, GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT),
+        params: makeStorage(`${label} params`, 32, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST),
+      };
+    };
+    const scalarBrickBuf = makeBricks("scalar bricks", scalarSize);
+    const velocityBrickBuf = makeBricks("velocity bricks", velocitySize);
+    const occDim = scalarSize >> 5;
+    const occCount = occDim * occDim * occDim;
+    const occupancySource = makeStorage("occupancy", occCount * 4, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    const occupancyDilated = makeStorage("occupancy dilated", occCount * 4, GPUBufferUsage.STORAGE);
+    const occupancyParams = makeStorage("occupancy params", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    device.queue.writeBuffer(occupancyParams, 0, new Uint32Array([occDim, 0, 0, 0]));
+    const markInfo = makeStorage("velocity mark info", 16, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
+    device.queue.writeBuffer(markInfo, 0, new Uint32Array([scalarSize >> 3, 0, 0, 0]));
+
+    const scalarBricks: BrickSet = {
+      ...scalarBrickBuf,
+      mark: pairGroup((slot) => bindGroup(markScalar, [
+        { binding: 0, resource: scalars.items[slot].view },
+        { binding: 1, resource: { buffer: scalarBrickBuf.mask } },
+        { binding: 2, resource: { buffer: occupancySource } },
+      ])),
+      dilate: bindGroup(dilateBricks, [
+        { binding: 0, resource: { buffer: scalarBrickBuf.mask } },
+        { binding: 1, resource: { buffer: scalarBrickBuf.dilated } },
+        { binding: 2, resource: { buffer: scalarBrickBuf.params } },
+      ]),
+      compact: bindGroup(compactBricks, [
+        { binding: 0, resource: { buffer: scalarBrickBuf.dilated } },
+        { binding: 1, resource: { buffer: scalarBrickBuf.counter } },
+        { binding: 2, resource: { buffer: scalarBrickBuf.list } },
+        { binding: 3, resource: { buffer: scalarBrickBuf.params } },
+      ]),
+      indirectGroup: bindGroup(writeIndirect, [
+        { binding: 0, resource: { buffer: scalarBrickBuf.counter } },
+        { binding: 1, resource: { buffer: scalarBrickBuf.indirect } },
+      ]),
+    };
+    const velocityBricks: BrickSet = {
+      ...velocityBrickBuf,
+      mark: pairGroup((slot) => bindGroup(markVelocity, [
+        { binding: 0, resource: velocity.items[slot].view },
+        { binding: 1, resource: { buffer: scalarBrickBuf.mask } },
+        { binding: 2, resource: { buffer: velocityBrickBuf.mask } },
+        { binding: 3, resource: { buffer: markInfo } },
+      ])),
+      dilate: bindGroup(dilateBricks, [
+        { binding: 0, resource: { buffer: velocityBrickBuf.mask } },
+        { binding: 1, resource: { buffer: velocityBrickBuf.dilated } },
+        { binding: 2, resource: { buffer: velocityBrickBuf.params } },
+      ]),
+      compact: bindGroup(compactBricks, [
+        { binding: 0, resource: { buffer: velocityBrickBuf.dilated } },
+        { binding: 1, resource: { buffer: velocityBrickBuf.counter } },
+        { binding: 2, resource: { buffer: velocityBrickBuf.list } },
+        { binding: 3, resource: { buffer: velocityBrickBuf.params } },
+      ]),
+      indirectGroup: bindGroup(writeIndirect, [
+        { binding: 0, resource: { buffer: velocityBrickBuf.counter } },
+        { binding: 1, resource: { buffer: velocityBrickBuf.indirect } },
+      ]),
+    };
+
+    const withSampler = (slot: Slot, velocitySlot: Slot): GPUBindGroupEntry[] => [
+      { binding: 2, resource: linearSampler },
+      { binding: 1, resource: velocity.items[velocitySlot].view },
+      { binding: 0, resource: scalars.items[slot].view },
+    ];
     const created: Fields = {
       velocitySize,
       scalarSize,
-      scalars: makePair("scalars", "rgba32float", scalarSize),
-      velocity: makePair("velocity", "rgba32float", velocitySize),
-      pressure: makePair("pressure", "r32float", velocitySize),
-      divergenceGrid: device.createTexture({
-        label: "divergence",
-        size: [velocitySize, velocitySize, velocitySize],
-        dimension: "3d",
-        format: "r32float",
-        usage,
-      }),
-      scalarHat: device.createTexture({
-        label: "scalar hat",
-        size: [scalarSize, scalarSize, scalarSize],
-        dimension: "3d",
-        format: "rgba32float",
-        usage,
-      }),
-      velocityHat: device.createTexture({
-        label: "velocity hat",
-        size: [velocitySize, velocitySize, velocitySize],
-        dimension: "3d",
-        format: "rgba32float",
-        usage,
-      }),
-      coarse: [1, 2, 3].map((shift) => {
-        const size = velocitySize >> shift;
-        return {
-          size,
-          pressure: makePair(`pressure ${size}`, "r32float", size),
-          rhs: scalar(`rhs ${size}`, size),
-        };
-      }),
+      shadowSize,
+      occDim,
+      textures,
+      buffers,
+      scalars,
+      velocity,
+      pressure,
+      scalarHat,
+      velocityHat,
+      shadow: shadowTex,
+      shadowGroup: pairGroup((slot) => bindGroup(shadow, [
+        { binding: 0, resource: scalars.items[slot].view },
+        { binding: 1, resource: linearSampler },
+        { binding: 2, resource: shadowTex.view },
+      ])),
+      coarse,
+      links,
+      scalarBricks,
+      velocityBricks,
+      occupancy: {
+        source: occupancySource,
+        dilated: occupancyDilated,
+        dilate: bindGroup(dilateOccupancy, [
+          { binding: 0, resource: { buffer: occupancySource } },
+          { binding: 1, resource: { buffer: occupancyDilated } },
+          { binding: 2, resource: { buffer: occupancyParams } },
+        ]),
+      },
+      advectScalar: gridGroup((slot, velocitySlot) => bindGroup(advectScalar, [
+        ...withSampler(slot, velocitySlot),
+        { binding: 3, resource: scalarHat.view },
+      ])),
+      advectVelocity: pairGroup((slot) => bindGroup(advectVelocity, [
+        { binding: 4, resource: velocity.items[slot].view },
+        { binding: 5, resource: velocity.items[flip(slot)].view },
+        { binding: 11, resource: linearSampler },
+      ])),
+      maccormack: gridGroup((slot, velocitySlot) => bindGroup(maccormack, [
+        { binding: 6, resource: scalars.items[slot].view },
+        { binding: 7, resource: velocity.items[velocitySlot].view },
+        { binding: 8, resource: linearSampler },
+        { binding: 9, resource: scalarHat.view },
+        { binding: 10, resource: scalars.items[flip(slot)].view },
+      ])),
+      vorticity: pairGroup((slot) => bindGroup(vorticity, [
+        { binding: 0, resource: velocity.items[slot].view },
+        { binding: 1, resource: velocityHat.view },
+      ])),
+      confine: gridGroup((slot, velocitySlot) => bindGroup(confine, [
+        { binding: 0, resource: velocity.items[velocitySlot].view },
+        { binding: 1, resource: velocityHat.view },
+        { binding: 2, resource: scalars.items[flip(slot)].view },
+        { binding: 3, resource: velocity.items[flip(velocitySlot)].view },
+        { binding: 4, resource: { buffer: turbulenceBuffer } },
+        { binding: 5, resource: linearSampler },
+      ])),
+      emitScalar: pairGroup((slot) => bindGroup(emitScalar, [
+        { binding: 0, resource: scalars.items[slot].view },
+        { binding: 1, resource: { buffer: emitterBuffer } },
+        { binding: 2, resource: scalars.items[flip(slot)].view },
+      ])),
+      emitVelocity: pairGroup((slot) => bindGroup(emitVelocity, [
+        { binding: 3, resource: velocity.items[slot].view },
+        { binding: 4, resource: { buffer: emitterBuffer } },
+        { binding: 5, resource: velocity.items[flip(slot)].view },
+      ])),
+      boundary: pairGroup((slot) => bindGroup(boundary, [
+        { binding: 0, resource: velocity.items[slot].view },
+        { binding: 1, resource: velocity.items[flip(slot)].view },
+      ])),
+      divergence: pairGroup((slot) => bindGroup(divergence, [
+        { binding: 0, resource: velocity.items[slot].view },
+        { binding: 1, resource: velocity.items[flip(slot)].view },
+      ])),
+      subtract: gridGroup((velocitySlot, pressureSlot) => bindGroup(subtract, [
+        { binding: 0, resource: velocity.items[velocitySlot].view },
+        { binding: 1, resource: pressure.items[pressureSlot].view },
+        { binding: 2, resource: velocity.items[flip(velocitySlot)].view },
+      ])),
+      jacobiFine: gridGroup((pressureSlot, velocitySlot) => bindGroup(jacobiFine, [
+        { binding: 0, resource: pressure.items[pressureSlot].view },
+        { binding: 1, resource: velocity.items[velocitySlot].view },
+        { binding: 2, resource: pressure.items[flip(pressureSlot)].view },
+      ])),
+      residualFine: gridGroup((pressureSlot, velocitySlot) => bindGroup(residualFine, [
+        { binding: 0, resource: pressure.items[pressureSlot].view },
+        { binding: 1, resource: velocity.items[velocitySlot].view },
+        { binding: 2, resource: pressure.items[flip(pressureSlot)].view },
+      ])),
+      group1: {
+        advectScalar: bindSparse(advectScalar, scalarBricks.list, sparseInfo),
+        advectVelocity: bindSparse(advectVelocity, velocityBricks.list, sparseInfo),
+        maccormack: bindSparse(maccormack, scalarBricks.list, sparseInfo),
+        vorticity: bindSparse(vorticity, velocityBricks.list, sparseInfo),
+        confine: bindSparse(confine, velocityBricks.list, sparseInfo),
+        emitScalar: bindSparse(emitScalar, scalarBricks.list, sparseInfo),
+        emitVelocity: bindSparse(emitVelocity, velocityBricks.list, sparseInfo),
+        boundary: bindSparse(boundary, velocityBricks.list, sparseInfo),
+        divergence: bindSparse(divergence, velocityBricks.list, sparseInfo),
+        subtract: bindSparse(subtract, velocityBricks.list, sparseInfo),
+        jacobi: bindSparse(jacobiFine, velocityBricks.list, sparseInfo),
+      },
     };
+
     const encoder = device.createCommandEncoder();
-    const clear = (texture: GPUTexture, pipeline: GPUComputePipeline, size: number) => {
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(pipeline);
-      pass.setBindGroup(0, bind(pipeline, [texture.createView()]));
-      const n = Math.ceil(size / 4);
-      pass.dispatchWorkgroups(n, n, n);
-      pass.end();
+    const clearBoth = (pair: Pair, size: number) => {
+      run(encoder, clearVector, pair.items[0].clear, size);
+      run(encoder, clearVector, pair.items[1].clear, size);
     };
-    clear(created.scalars.read, clearVector, scalarSize);
-    clear(created.scalars.write, clearVector, scalarSize);
-    clear(created.velocity.read, clearVector, velocitySize);
-    clear(created.velocity.write, clearVector, velocitySize);
-    clear(created.pressure.read, clearScalar, velocitySize);
-    clear(created.pressure.write, clearScalar, velocitySize);
+    clearBoth(created.scalars, scalarSize);
+    clearBoth(created.velocity, velocitySize);
+    clearBoth(created.pressure, velocitySize);
+    run(encoder, clearVector, created.scalarHat.clear, scalarSize);
+    run(encoder, clearVector, created.velocityHat.clear, velocitySize);
     for (const level of created.coarse) {
-      clear(level.pressure.read, clearScalar, level.size);
-      clear(level.pressure.write, clearScalar, level.size);
+      run(encoder, clearVector, level.pressure.items[0].clear, level.size);
+      run(encoder, clearVector, level.pressure.items[1].clear, level.size);
     }
     device.queue.submit([encoder.finish()]);
     return created;
@@ -315,25 +633,17 @@ try {
   };
 
   const destroyFields = (set: Fields) => {
-    const textures = [
-      set.scalars.read, set.scalars.write,
-      set.velocity.read, set.velocity.write,
-      set.pressure.read, set.pressure.write,
-      set.divergenceGrid, set.scalarHat, set.velocityHat,
-    ];
-    for (const level of set.coarse) {
-      textures.push(level.pressure.read, level.pressure.write, level.rhs);
-    }
-    for (const texture of textures) texture.destroy();
+    for (const texture of set.textures) texture.destroy();
+    for (const buffer of set.buffers) buffer.destroy();
   };
 
   let fields = makeFields(128, 256);
   configureGrid(true);
   let retired = Promise.resolve();
-  const retireFields = (old: Fields) => {
+  const retire = (destroy: () => void) => {
     retired = retired.then(async () => {
       await device.queue.onSubmittedWorkDone();
-      destroyFields(old);
+      destroy();
     });
   };
   const selectGrid = (velocitySize: number, scalarSize: number) => {
@@ -358,8 +668,9 @@ try {
     emitterValue[1] *= scale;
     emitterValue[2] *= scale;
     fields = created;
+    historyReady = false;
     configureGrid();
-    retireFields(previous);
+    retire(() => destroyFields(previous));
   };
   resolutionRoot.addEventListener("click", (event) => {
     const target = event.target;
@@ -463,22 +774,16 @@ try {
     event.preventDefault();
     distance = Math.min(8, Math.max(0.75, distance * Math.exp(event.deltaY * 0.001)));
   }, { passive: false });
-  const linearSampler = device.createSampler({
-    label: "density",
-    magFilter: "linear",
-    minFilter: "linear",
-    mipmapFilter: "nearest",
-    addressModeU: "clamp-to-edge",
-    addressModeV: "clamp-to-edge",
-    addressModeW: "clamp-to-edge",
-  });
 
-  // Four vec3 uniforms, each padded to 16 bytes: pos, right, up, forward.
+  // Four vec3 uniforms for the current camera, then the same four from last frame.
   const cameraBuffer = device.createBuffer({
-    size: 64,
+    size: 128,
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
-  const cameraValue = new Float32Array(16);
+  const cameraValue = new Float32Array(32);
+  const currCam = new Float32Array(16);
+  const prevCam = new Float32Array(16);
+  let hasPrevCam = false;
   const writeCamera = () => {
     const cosPitch = Math.cos(pitch);
     const sinPitch = Math.sin(pitch);
@@ -498,19 +803,26 @@ try {
     rx /= rightLength;
     ry /= rightLength;
     rz /= rightLength;
-    cameraValue[0] = x;
-    cameraValue[1] = y;
-    cameraValue[2] = z;
-    cameraValue[4] = rx;
-    cameraValue[5] = ry;
-    cameraValue[6] = rz;
-    cameraValue[8] = ry * fz - rz * fy;
-    cameraValue[9] = rz * fx - rx * fz;
-    cameraValue[10] = rx * fy - ry * fx;
-    cameraValue[12] = fx;
-    cameraValue[13] = fy;
-    cameraValue[14] = fz;
+    currCam[0] = x;
+    currCam[1] = y;
+    currCam[2] = z;
+    currCam[4] = rx;
+    currCam[5] = ry;
+    currCam[6] = rz;
+    currCam[8] = ry * fz - rz * fy;
+    currCam[9] = rz * fx - rx * fz;
+    currCam[10] = rx * fy - ry * fx;
+    currCam[12] = fx;
+    currCam[13] = fy;
+    currCam[14] = fz;
+    if (!hasPrevCam) {
+      prevCam.set(currCam);
+      hasPrevCam = true;
+    }
+    cameraValue.set(currCam, 0);
+    cameraValue.set(prevCam, 16);
     device.queue.writeBuffer(cameraBuffer, 0, cameraValue);
+    prevCam.set(currCam);
   };
 
   // Hit on the view plane through the origin. Matches present.wgsl: ray = forward + right * ndc.x + up * ndc.y.
@@ -518,12 +830,12 @@ try {
     const aspect = canvas.width / Math.max(canvas.height, 1);
     const ndcX = (u * 2 - 1) * aspect;
     const ndcY = 1 - 2 * v;
-    const rx = cameraValue[4];
-    const ry = cameraValue[5];
-    const rz = cameraValue[6];
-    const ux = cameraValue[8];
-    const uy = cameraValue[9];
-    const uz = cameraValue[10];
+    const rx = currCam[4];
+    const ry = currCam[5];
+    const rz = currCam[6];
+    const ux = currCam[8];
+    const uy = currCam[9];
+    const uz = currCam[10];
     return {
       x: (rx * ndcX + ux * ndcY) * distance,
       y: (ry * ndcX + uy * ndcY) * distance,
@@ -580,12 +892,125 @@ try {
     writeEmitter();
   };
 
+  const frameBytes = new ArrayBuffer(16);
+  const frameFloat = new Float32Array(frameBytes);
+  const frameUint = new Uint32Array(frameBytes);
+  const frameBuffer = device.createBuffer({
+    size: 16,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+  let frameIndex = 0;
+  const writeFrame = (mix: number, occDim: number) => {
+    frameFloat[0] = frameIndex;
+    frameFloat[1] = mix;
+    frameUint[2] = occDim;
+    frameUint[3] = 0;
+    device.queue.writeBuffer(frameBuffer, 0, frameBytes);
+  };
+
+  const brickParamBytes = new ArrayBuffer(32);
+  const brickParamFloat = new Float32Array(brickParamBytes);
+  const brickParamUint = new Uint32Array(brickParamBytes);
+  const writeBrickParams = (buffer: GPUBuffer, center: [number, number, number], radius: number, paintingFlag: number, shell: number, dim: number) => {
+    // vec3 occupies 12 bytes. The following f32 starts at byte 12, not 16.
+    brickParamFloat[0] = center[0];
+    brickParamFloat[1] = center[1];
+    brickParamFloat[2] = center[2];
+    brickParamFloat[3] = radius;
+    brickParamFloat[4] = paintingFlag;
+    brickParamUint[5] = shell;
+    brickParamUint[6] = dim;
+    device.queue.writeBuffer(buffer, 0, brickParamBytes);
+  };
+
+  type ScreenTargets = {
+    width: number;
+    height: number;
+    halfW: number;
+    halfH: number;
+    half: GPUTexture;
+    halfView: GPUTextureView;
+    history: [GPUTexture, GPUTexture];
+    historyView: [GPUTextureView, GPUTextureView];
+    read: Slot;
+  };
+  let screen: ScreenTargets | null = null;
+  let historyReady = false;
+  const ensureScreen = (width: number, height: number) => {
+    const halfW = Math.max(1, Math.floor(width / 2));
+    const halfH = Math.max(1, Math.floor(height / 2));
+    if (screen && screen.width === width && screen.height === height) return;
+    const previous = screen;
+    const allocate = (label: string, w: number, h: number) => {
+      const texture = device.createTexture({
+        label,
+        size: [w, h],
+        format: "rgba16float",
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING,
+      });
+      return { texture, view: texture.createView() };
+    };
+    const half = allocate("half color", halfW, halfH);
+    const history0 = allocate("history 0", width, height);
+    const history1 = allocate("history 1", width, height);
+    screen = {
+      width,
+      height,
+      halfW,
+      halfH,
+      half: half.texture,
+      halfView: half.view,
+      history: [history0.texture, history1.texture],
+      historyView: [history0.view, history1.view],
+      read: 0,
+    };
+    historyReady = false;
+    if (previous) {
+      retire(() => {
+        previous.half.destroy();
+        previous.history[0].destroy();
+        previous.history[1].destroy();
+      });
+    }
+  };
+
+  let presentCache: { fields: Fields; half: GPUTexture; groups: [GPUBindGroup, GPUBindGroup] } | null = null;
+  const presentGroup = (scalarIndex: Slot, target: ScreenTargets) => {
+    if (!presentCache || presentCache.fields !== fields || presentCache.half !== target.half) {
+      presentCache = {
+        fields,
+        half: target.half,
+        groups: pairGroup((slot) => bindGroup(present, [
+          { binding: 0, resource: target.halfView },
+          { binding: 1, resource: fields.scalars.items[slot].view },
+          { binding: 2, resource: linearSampler },
+          { binding: 3, resource: { buffer: cameraBuffer } },
+          { binding: 4, resource: { buffer: frameBuffer } },
+          { binding: 5, resource: fields.shadow.view },
+          { binding: 6, resource: { buffer: fields.occupancy.dilated } },
+        ])),
+      };
+    }
+    return presentCache.groups[scalarIndex];
+  };
+
+  const clearDest = (encoder: GPUCommandEncoder, pair: Pair, size: number) => {
+    run(encoder, clearVector, pair.items[flip(pair.readIndex)].clear, size);
+  };
+  const copyPressure = (encoder: GPUCommandEncoder, pair: Pair, size: number) => {
+    encoder.copyTextureToTexture(
+      { texture: pair.items[pair.readIndex].texture },
+      { texture: pair.items[flip(pair.readIndex)].texture },
+      { width: size, height: size, depthOrArrayLayers: size },
+    );
+  };
+
   let last = performance.now();
   let sampleMs = 0;
   let sampleFrames = 0;
 
   const frame = () => {
-    const { scalars, velocity, pressure, divergenceGrid, scalarHat, velocityHat, coarse, velocitySize, scalarSize } = fields;
+    const { scalars, velocity, pressure, scalarHat, velocityHat, coarse, links, velocitySize, scalarSize, scalarBricks, velocityBricks, occupancy, group1 } = fields;
     const scale = Math.min(window.devicePixelRatio || 1, 2);
     const width = Math.max(1, Math.floor(canvas.clientWidth * scale));
     const height = Math.max(1, Math.floor(canvas.clientHeight * scale));
@@ -593,6 +1018,9 @@ try {
       canvas.width = width;
       canvas.height = height;
     }
+    ensureScreen(width, height);
+    const target = screen;
+    if (!target) throw new Error("Missing half-resolution target.");
 
     const wallDt = Math.min(0.05, (performance.now() - last) / 1000);
     writeInjectColor(wallDt);
@@ -604,19 +1032,11 @@ try {
     emitterValue[7] = injecting ? 1 : 0;
     emitterValue[11] = Math.min(DOSE_CAP, cursorSpeed * DOSE_PER_SPEED);
     writeEmitter();
-
-    const encoder = device.createCommandEncoder();
-
-    dispatch(encoder, advectScalar, [
-      scalars.read.createView(),
-      velocity.read.createView(),
-      linearSampler,
-      scalarHat.createView(),
-    ], scalarSize);
-    dispatch(encoder, advectVelocity, [
-      velocity.read.createView(),
-      velocity.write.createView(),
-    ], velocitySize, 4);
+    const scalarScale = scalarSize / velocitySize;
+    const brush: [number, number, number] = [emitterValue[0], emitterValue[1], emitterValue[2]];
+    writeBrickParams(scalarBricks.params, [brush[0] * scalarScale, brush[1] * scalarScale, brush[2] * scalarScale], emitterValue[3] * scalarScale, injecting ? 1 : 0, 0, scalarBricks.dim);
+    writeBrickParams(velocityBricks.params, brush, emitterValue[3], injecting ? 1 : 0, 1, velocityBricks.dim);
+    writeFrame(historyReady ? HISTORY_MIX : 0, fields.occDim);
 
     const confinement = Number(confineInput.value);
     const curl = Number(curlInput.value);
@@ -629,123 +1049,138 @@ try {
     simTime += DT;
     device.queue.writeBuffer(turbulenceBuffer, 0, turbulenceValue);
 
-    // Scalar corrector bindings continue at 6.
-    dispatch(encoder, maccormack, [
-      scalars.read.createView(),
-      velocity.read.createView(),
-      linearSampler,
-      scalarHat.createView(),
-      scalars.write.createView(),
-    ], scalarSize, 6);
+    const encoder = device.createCommandEncoder();
+    encoder.clearBuffer(scalarBricks.counter);
+    encoder.clearBuffer(velocityBricks.counter);
+    encoder.clearBuffer(occupancy.source);
+    runCount(encoder, markScalar, scalarBricks.mark[scalars.readIndex], scalarBricks.count);
+    runCount(encoder, markVelocity, velocityBricks.mark[velocity.readIndex], velocityBricks.count);
+    runCount(encoder, dilateBricks, scalarBricks.dilate, scalarBricks.count);
+    runCount(encoder, dilateBricks, velocityBricks.dilate, velocityBricks.count);
+    runCount(encoder, dilateOccupancy, occupancy.dilate, fields.occDim ** 3);
+    runCount(encoder, compactBricks, scalarBricks.compact, scalarBricks.count);
+    runCount(encoder, compactBricks, velocityBricks.compact, velocityBricks.count);
+    runCount(encoder, writeIndirect, scalarBricks.indirectGroup, 1, 1);
+    runCount(encoder, writeIndirect, velocityBricks.indirectGroup, 1, 1);
+
+    run(encoder, clearVector, scalarHat.clear, scalarSize);
+    runIndirect(encoder, advectScalar, fields.advectScalar[scalars.readIndex][velocity.readIndex], group1.advectScalar, scalarBricks.indirect);
+    clearDest(encoder, velocity, velocitySize);
+    runIndirect(encoder, advectVelocity, fields.advectVelocity[velocity.readIndex], group1.advectVelocity, velocityBricks.indirect);
+
+    clearDest(encoder, scalars, scalarSize);
+    runIndirect(encoder, maccormack, fields.maccormack[scalars.readIndex][velocity.readIndex], group1.maccormack, scalarBricks.indirect);
 
     // Sharpen the ring and wrinkle it at the voxel scale before the emitter
     // adds into the source and the projection removes the extra divergence.
     if (confinement > 0 || curl > 0 || buoyancy !== 0) {
       swap(velocity);
       if (confinement > 0) {
-        dispatch(encoder, vorticity, [
-          velocity.read.createView(),
-          velocityHat.createView(),
-        ], velocitySize);
+        run(encoder, clearVector, velocityHat.clear, velocitySize);
+        runIndirect(encoder, vorticity, fields.vorticity[velocity.readIndex], group1.vorticity, velocityBricks.indirect);
       }
-      dispatch(encoder, confine, [
-        velocity.read.createView(),
-        velocityHat.createView(),
-        scalars.write.createView(),
-        velocity.write.createView(),
-        { buffer: turbulenceBuffer },
-        linearSampler,
-      ], velocitySize);
+      clearDest(encoder, velocity, velocitySize);
+      runIndirect(encoder, confine, fields.confine[scalars.readIndex][velocity.readIndex], group1.confine, velocityBricks.indirect);
     }
 
     // Read the post-advection field and write the other buffer, so a moving
     // brush can add without the swap putting a stale copy back in front.
     if (injecting) {
-      dispatch(encoder, emitScalar, [
-        scalars.read.createView(),
-        { buffer: emitterBuffer },
-        scalars.write.createView(),
-      ], scalarSize);
-      dispatch(encoder, emitVelocity, [
-        velocity.read.createView(),
-        { buffer: emitterBuffer },
-        velocity.write.createView(),
-      ], velocitySize, 3);
+      run(encoder, clearVector, scalars.items[scalars.readIndex].clear, scalarSize);
+      runIndirect(encoder, emitScalar, fields.emitScalar[scalars.readIndex], group1.emitScalar, scalarBricks.indirect);
+      run(encoder, clearVector, velocity.items[velocity.readIndex].clear, velocitySize);
+      runIndirect(encoder, emitVelocity, fields.emitVelocity[velocity.readIndex], group1.emitVelocity, velocityBricks.indirect);
     } else {
       swap(scalars);
       swap(velocity);
     }
 
     // Outflow after advection, forces, and the emitter, before divergence.
-    dispatch(encoder, boundary, [
-      velocity.read.createView(),
-      velocity.write.createView(),
-    ], velocitySize);
+    clearDest(encoder, velocity, velocitySize);
+    runIndirect(encoder, boundary, fields.boundary[velocity.readIndex], group1.boundary, velocityBricks.indirect);
     swap(velocity);
 
-    dispatch(encoder, divergence, [
-      velocity.read.createView(),
-      divergenceGrid.createView(),
-    ], velocitySize);
+    clearDest(encoder, velocity, velocitySize);
+    runIndirect(encoder, divergence, fields.divergence[velocity.readIndex], group1.divergence, velocityBricks.indirect);
+    swap(velocity);
 
-    // One V-cycle. The fine pressure keeps last frame's solution; coarser levels solve a correction from zero.
-    const levels: Level[] = [
-      { size: velocitySize, pressure, rhs: divergenceGrid },
-      ...coarse,
-    ];
-    for (let index = 0; index < levels.length - 1; index++) {
-      const level = levels[index];
-      const next = levels[index + 1];
-      smooth(encoder, level, SMOOTH_STEPS);
-      dispatch(encoder, residual, [
-        level.pressure.read.createView(),
-        level.rhs.createView(),
-        level.pressure.write.createView(),
-      ], level.size);
-      dispatch(encoder, restrict, [
-        level.pressure.write.createView(),
-        next.rhs.createView(),
-      ], next.size);
-      dispatch(encoder, clearScalar, [next.pressure.read.createView()], next.size);
+    // One V-cycle. Fine Jacobi runs on active bricks. Residual, restriction,
+    // prolongation, and the coarse grids stay dense so large-scale pressure still
+    // sees the whole plume. The fine pressure keeps last frame's solution;
+    // coarser levels solve a correction from zero.
+    const smoothFine = (steps: number) => {
+      for (let iteration = 0; iteration < steps; iteration++) {
+        copyPressure(encoder, pressure, velocitySize);
+        runIndirect(encoder, jacobiFine, fields.jacobiFine[pressure.readIndex][velocity.readIndex], group1.jacobi, velocityBricks.indirect);
+        swap(pressure);
+      }
+    };
+    const smoothLevel = (level: CoarseLevel, steps: number) => {
+      for (let iteration = 0; iteration < steps; iteration++) {
+        run(encoder, jacobiCoarse, level.jacobi[level.pressure.readIndex], level.size, jacobiCoarse1);
+        swap(level.pressure);
+      }
+    };
+    for (let index = 0; index < links.length; index++) {
+      if (index === 0) {
+        smoothFine(SMOOTH_STEPS);
+        run(encoder, residualFine, fields.residualFine[pressure.readIndex][velocity.readIndex], velocitySize, residualFine1);
+        run(encoder, restrict, links[0].restrict[pressure.readIndex], coarse[0].size);
+      } else {
+        const level = coarse[index - 1];
+        smoothLevel(level, SMOOTH_STEPS);
+        run(encoder, residualCoarse, level.residual[level.pressure.readIndex], level.size, residualCoarse1);
+        run(encoder, restrict, links[index].restrict[level.pressure.readIndex], coarse[index].size);
+      }
+      const next = coarse[index];
+      run(encoder, clearVector, next.pressure.items[next.pressure.readIndex].clear, next.size);
     }
-    smooth(encoder, levels[levels.length - 1], COARSE_STEPS);
-    for (let index = levels.length - 2; index >= 0; index--) {
-      const level = levels[index];
-      const next = levels[index + 1];
-      dispatch(encoder, prolongate, [
-        level.pressure.read.createView(),
-        next.pressure.read.createView(),
-        level.pressure.write.createView(),
-      ], level.size);
-      swap(level.pressure);
-      smooth(encoder, level, SMOOTH_STEPS);
+    smoothLevel(coarse[coarse.length - 1], COARSE_STEPS);
+    for (let index = links.length - 1; index >= 0; index--) {
+      const finer = index === 0 ? pressure : coarse[index - 1].pressure;
+      const coarser = coarse[index].pressure;
+      const finerSize = index === 0 ? velocitySize : coarse[index - 1].size;
+      run(encoder, prolongate, links[index].prolongate[finer.readIndex][coarser.readIndex], finerSize);
+      swap(finer);
+      if (index === 0) smoothFine(SMOOTH_STEPS);
+      else smoothLevel(coarse[index - 1], SMOOTH_STEPS);
     }
 
-    dispatch(encoder, subtract, [
-      velocity.read.createView(),
-      pressure.read.createView(),
-      velocity.write.createView(),
-    ], velocitySize);
+    clearDest(encoder, velocity, velocitySize);
+    runIndirect(encoder, subtract, fields.subtract[velocity.readIndex][pressure.readIndex], group1.subtract, velocityBricks.indirect);
     swap(velocity);
 
-    dispatch(encoder, boundary, [
-      velocity.read.createView(),
-      velocity.write.createView(),
-    ], velocitySize);
+    clearDest(encoder, velocity, velocitySize);
+    runIndirect(encoder, boundary, fields.boundary[velocity.readIndex], group1.boundary, velocityBricks.indirect);
     swap(velocity);
 
-    const drawPass = encoder.beginComputePass();
-    drawPass.setPipeline(present);
-    drawPass.setBindGroup(0, bind(present, [
-      context.getCurrentTexture().createView(),
-      scalars.read.createView(),
-      linearSampler,
-      { buffer: cameraBuffer },
+    run(encoder, shadow, fields.shadowGroup[scalars.readIndex], fields.shadowSize);
+
+    const draw = encoder.beginComputePass();
+    draw.setPipeline(present);
+    draw.setBindGroup(0, presentGroup(scalars.readIndex, target));
+    draw.dispatchWorkgroups(Math.ceil(target.halfW / 8), Math.ceil(target.halfH / 8));
+    draw.end();
+
+    const historyWrite = flip(target.read);
+    const upsample = encoder.beginComputePass();
+    upsample.setPipeline(temporal);
+    upsample.setBindGroup(0, bindGroup(temporal, [
+      { binding: 0, resource: context.getCurrentTexture().createView() },
+      { binding: 1, resource: target.halfView },
+      { binding: 2, resource: target.historyView[target.read] },
+      { binding: 3, resource: target.historyView[historyWrite] },
+      { binding: 4, resource: linearSampler },
+      { binding: 5, resource: { buffer: cameraBuffer } },
+      { binding: 6, resource: { buffer: frameBuffer } },
     ]));
-    drawPass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
-    drawPass.end();
+    upsample.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+    upsample.end();
 
     device.queue.submit([encoder.finish()]);
+    target.read = historyWrite;
+    historyReady = true;
+    frameIndex += 1;
 
     const now = performance.now();
     sampleMs += now - last;

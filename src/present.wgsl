@@ -1,23 +1,35 @@
 // One step per visual voxel. 448 covers the diagonal of a 256³ volume.
 const SIGMA = 16.0;
 const MAX_STEPS = 448;
-const SHADOW_STEPS = 8;
-const SHADOW_STEP = 1.0 / 16.0;
-const SHADOW_SIGMA = 32.0;
 const LIGHT_COLOR = vec3(1.0, 0.94, 0.86);
 const AMBIENT_COLOR = vec3(0.02, 0.025, 0.04);
+const POWDER = 2.5;
 
 struct Camera {
   pos: vec3<f32>,
   right: vec3<f32>,
   up: vec3<f32>,
   forward: vec3<f32>,
+  prev_pos: vec3<f32>,
+  prev_right: vec3<f32>,
+  prev_up: vec3<f32>,
+  prev_forward: vec3<f32>,
 }
 
-@group(0) @binding(0) var screen: texture_storage_2d<rgba8unorm, write>;
+struct FrameInfo {
+  frame: f32,
+  history_mix: f32,
+  occ_dim: u32,
+  pad: u32,
+}
+
+@group(0) @binding(0) var screen: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(1) var density_in: texture_3d<f32>;
 @group(0) @binding(2) var linear_sampler: sampler;
 @group(0) @binding(3) var<uniform> camera: Camera;
+@group(0) @binding(4) var<uniform> frame: FrameInfo;
+@group(0) @binding(5) var shadow_in: texture_3d<f32>;
+@group(0) @binding(6) var<storage, read> occupancy: array<u32>;
 
 // Slab test against the unit cube. x is tNear, y is tFar.
 fn cube_span(origin: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
@@ -31,24 +43,64 @@ fn cube_span(origin: vec3<f32>, dir: vec3<f32>) -> vec2<f32> {
   return vec2(t_near, t_far);
 }
 
-// Interleaved gradient noise in [0, 1). Breaks up the march into per-pixel phases.
+// Interleaved gradient noise in [0, 1), advanced by a golden-ratio frame so
+// temporal accumulation can resolve it.
 fn interleaved_gradient(coord: vec2<f32>) -> f32 {
-  return fract(52.9829189 * fract(dot(coord, vec2(0.06711056, 0.00583715))));
+  let base = fract(52.9829189 * fract(dot(coord, vec2(0.06711056, 0.00583715))));
+  return fract(base + frame.frame * 0.61803398875);
 }
 
-fn light_transmittance(world: vec3<f32>) -> f32 {
-  let light_dir = normalize(vec3(0.5, 1.0, 0.3));
-  var tau_light = 0.0;
-  var pos = world;
-  for (var step = 0; step < SHADOW_STEPS; step++) {
-    pos += light_dir * SHADOW_STEP;
-    let uvw = pos + vec3(0.5);
-    if (any(uvw <= vec3(0.0)) || any(uvw >= vec3(1.0))) {
-      break;
-    }
-    tau_light += textureSampleLevel(density_in, linear_sampler, uvw, 0.0).r * SHADOW_STEP;
+// Henyey-Greenstein without the 1/4π factor, so an isotropic lobe (g = 0) stays 1.
+fn henyey_greenstein(g: f32, cos_theta: f32) -> f32 {
+  let g2 = g * g;
+  let denom = 1.0 + g2 - 2.0 * g * cos_theta;
+  return (1.0 - g2) / (denom * sqrt(denom));
+}
+
+fn occupancy_at(cell: vec3<i32>, dim: u32) -> u32 {
+  if (any(cell < vec3<i32>(0)) || any(cell >= vec3<i32>(i32(dim)))) {
+    return 0u;
   }
-  return exp(-tau_light * SHADOW_SIGMA);
+  let c = vec3<u32>(cell);
+  return occupancy[c.x + dim * (c.y + dim * c.z)];
+}
+
+// Distance to step so the next sample lands in the following 32³ cell.
+// 0 means this cell contains smoke and the march should take a fine step.
+fn empty_jump(world: vec3<f32>, ray_dir: vec3<f32>) -> f32 {
+  let dim = frame.occ_dim;
+  if (dim == 0u) {
+    return 0.0;
+  }
+  let uvw = world + vec3(0.5);
+  if (any(uvw <= vec3(0.0)) || any(uvw >= vec3(1.0))) {
+    return 0.0;
+  }
+  let cells = f32(dim);
+  let coord = uvw * cells;
+  let cell = clamp(vec3<i32>(coord), vec3<i32>(0), vec3<i32>(i32(dim) - 1));
+  if (occupancy_at(cell, dim) != 0u) {
+    return 0.0;
+  }
+  let local = coord - vec3<f32>(cell);
+  let cell_size = 1.0 / cells;
+  var t_exit = 1e6;
+  if (ray_dir.x > 1e-6) {
+    t_exit = min(t_exit, (1.0 - local.x) * cell_size / ray_dir.x);
+  } else if (ray_dir.x < -1e-6) {
+    t_exit = min(t_exit, local.x * cell_size / -ray_dir.x);
+  }
+  if (ray_dir.y > 1e-6) {
+    t_exit = min(t_exit, (1.0 - local.y) * cell_size / ray_dir.y);
+  } else if (ray_dir.y < -1e-6) {
+    t_exit = min(t_exit, local.y * cell_size / -ray_dir.y);
+  }
+  if (ray_dir.z > 1e-6) {
+    t_exit = min(t_exit, (1.0 - local.z) * cell_size / ray_dir.z);
+  } else if (ray_dir.z < -1e-6) {
+    t_exit = min(t_exit, local.z * cell_size / -ray_dir.z);
+  }
+  return max(t_exit, 1e-5) + 1e-4;
 }
 
 @compute @workgroup_size(8, 8)
@@ -69,20 +121,33 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
   let t_near = max(hit.x, 0.0);
   let t_far = hit.y;
   if (t_near >= t_far) {
-    textureStore(screen, vec2<i32>(id.xy), vec4(0.0, 0.0, 0.0, 1.0));
+    textureStore(screen, vec2<i32>(id.xy), vec4(0.0, 0.0, 0.0, -1.0));
     return;
   }
+
+  let light_dir = normalize(vec3(0.5, 1.0, 0.3));
+  let cos_theta = dot(ray_dir, light_dir);
+  // Forward lobe lights the silver rim when the key is behind the smoke.
+  // The back lobe fills the front-lit side.
+  let phase = mix(henyey_greenstein(-0.25, cos_theta), henyey_greenstein(0.65, cos_theta), 0.5);
 
   // Grid index 0 is the bottom, so world Y maps straight into the texture.
   let step_size = 1.0 / f32(textureDimensions(density_in).x);
   var t = t_near + step_size * interleaved_gradient(vec2<f32>(id.xy));
   var transmittance = 1.0;
   var accum = vec3(0.0);
+  var depth_w = 0.0;
+  var depth_t = 0.0;
   for (var step = 0; step < MAX_STEPS; step++) {
     if (t >= t_far || transmittance < 0.01) {
       break;
     }
     let world = camera.pos + ray_dir * t;
+    let jump = empty_jump(world, ray_dir);
+    if (jump > 0.0) {
+      t += jump;
+      continue;
+    }
     let uvw = world + vec3(0.5);
     let voxel = textureSampleLevel(density_in, linear_sampler, uvw, 0.0);
     let density = voxel.r;
@@ -90,12 +155,20 @@ fn present(@builtin(global_invocation_id) id: vec3<u32>) {
     if (density > 0.001) {
       // gba is density * color, so the ratio is the brush hue after filtering.
       let albedo = clamp(voxel.gba / density, vec3(0.0), vec3(1.0));
-      let scattering = albedo * (LIGHT_COLOR * light_transmittance(world) + AMBIENT_COLOR);
-      accum += transmittance * (1.0 - step_transmittance) * scattering;
+      let shadow = textureSampleLevel(shadow_in, linear_sampler, uvw, 0.0).r;
+      // Beer-powder: thin edges stay dark, dense folds take the direct light.
+      let powder = 1.0 - exp(-density * POWDER);
+      let direct = LIGHT_COLOR * shadow * phase * powder;
+      let scattering = albedo * (direct + AMBIENT_COLOR);
+      let weight = transmittance * (1.0 - step_transmittance);
+      accum += weight * scattering;
+      depth_w += weight;
+      depth_t += weight * t;
     }
     transmittance *= step_transmittance;
     t += step_size;
   }
 
-  textureStore(screen, vec2<i32>(id.xy), vec4(accum, 1.0));
+  let ray_t = select(-1.0, depth_t / depth_w, depth_w > 1e-4);
+  textureStore(screen, vec2<i32>(id.xy), vec4(accum, ray_t));
 }
