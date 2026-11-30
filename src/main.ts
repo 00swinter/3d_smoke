@@ -161,11 +161,7 @@ try {
   if (limits.maxComputeInvocationsPerWorkgroup < 256 || limits.maxComputeWorkgroupSizeX < 8 || limits.maxComputeWorkgroupSizeY < 8 || limits.maxComputeWorkgroupSizeZ < 4) {
     throw new Error("This GPU cannot run compute workgroups of 8×8×4.");
   }
-  device.addEventListener("uncapturederror", (event) => {
-    const error = event.error as GPUError;
-    console.error(error);
-    if (!resolutionError.textContent) resolutionError.textContent = error.message;
-  });
+  device.addEventListener("uncapturederror", (event) => console.error(event.error));
 
   const context = canvas.getContext("webgpu");
   if (!context) throw new Error("Could not create a WebGPU context.");
