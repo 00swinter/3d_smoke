@@ -65,11 +65,19 @@ if (!canvas || !stats || !radiusInput || !radiusLabel || !confineInput || !confi
 
 const MODE_NAMES = ["density", "velocity", "pressure"];
 let mode = 1;
+let paused = false;
 const showMode = () => {
-  modeLabel.textContent = `${mode} ${MODE_NAMES[mode - 1]}`;
+  modeLabel.textContent = `${mode} ${MODE_NAMES[mode - 1]}${paused ? "  paused" : ""}`;
 };
 showMode();
 window.addEventListener("keydown", (event) => {
+  if (event.code === "Space") {
+    event.preventDefault();
+    if (event.repeat) return;
+    paused = !paused;
+    showMode();
+    return;
+  }
   if (event.key !== "1" && event.key !== "2" && event.key !== "3") return;
   mode = Number(event.key);
   showMode();
@@ -1059,7 +1067,7 @@ try {
     if (!target) throw new Error("Missing half-resolution target.");
 
     const wallDt = Math.min(0.05, (performance.now() - last) / 1000);
-    writeInjectColor(wallDt);
+    writeInjectColor(paused ? 0 : wallDt);
     writeCamera();
     writeCursorEmitter();
     const cursorSpeed = Math.hypot(emitterValue[8], emitterValue[9], emitterValue[10]);
@@ -1074,123 +1082,125 @@ try {
     writeBrickParams(velocityBricks.params, brush, emitterValue[3], injecting ? 1 : 0, 1, velocityBricks.dim);
     writeFrame(historyReady ? HISTORY_MIX : 0, fields.occDim);
 
-    const confinement = Number(confineInput.value);
-    const curl = Number(curlInput.value);
-    const buoyancy = Number(buoyancyInput.value);
-    turbulenceValue[0] = confinement;
-    turbulenceValue[1] = curl;
-    turbulenceValue[2] = simTime;
-    turbulenceValue[3] = DT;
-    turbulenceValue[4] = buoyancy;
-    simTime += DT;
-    device.queue.writeBuffer(turbulenceBuffer, 0, turbulenceValue);
-
     const encoder = device.createCommandEncoder();
-    encoder.clearBuffer(scalarBricks.counter);
-    encoder.clearBuffer(velocityBricks.counter);
-    encoder.clearBuffer(occupancy.source);
-    runCount(encoder, markScalar, scalarBricks.mark[scalars.readIndex], scalarBricks.count);
-    runCount(encoder, markVelocity, velocityBricks.mark[velocity.readIndex], velocityBricks.count);
-    runCount(encoder, dilateBricks, scalarBricks.dilate, scalarBricks.count);
-    runCount(encoder, dilateBricks, velocityBricks.dilate, velocityBricks.count);
-    runCount(encoder, dilateOccupancy, occupancy.dilate, fields.occDim ** 3);
-    runCount(encoder, compactBricks, scalarBricks.compact, scalarBricks.count);
-    runCount(encoder, compactBricks, velocityBricks.compact, velocityBricks.count);
-    runCount(encoder, writeIndirect, scalarBricks.indirectGroup, 1, 1);
-    runCount(encoder, writeIndirect, velocityBricks.indirectGroup, 1, 1);
+    if (!paused) {
+      const confinement = Number(confineInput.value);
+      const curl = Number(curlInput.value);
+      const buoyancy = Number(buoyancyInput.value);
+      turbulenceValue[0] = confinement;
+      turbulenceValue[1] = curl;
+      turbulenceValue[2] = simTime;
+      turbulenceValue[3] = DT;
+      turbulenceValue[4] = buoyancy;
+      simTime += DT;
+      device.queue.writeBuffer(turbulenceBuffer, 0, turbulenceValue);
 
-    run(encoder, clearVector, scalarHat.clear, scalarSize);
-    runIndirect(encoder, advectScalar, fields.advectScalar[scalars.readIndex][velocity.readIndex], group1.advectScalar, scalarBricks.indirect);
-    clearDest(encoder, velocity, velocitySize);
-    runIndirect(encoder, advectVelocity, fields.advectVelocity[velocity.readIndex], group1.advectVelocity, velocityBricks.indirect);
+      encoder.clearBuffer(scalarBricks.counter);
+      encoder.clearBuffer(velocityBricks.counter);
+      encoder.clearBuffer(occupancy.source);
+      runCount(encoder, markScalar, scalarBricks.mark[scalars.readIndex], scalarBricks.count);
+      runCount(encoder, markVelocity, velocityBricks.mark[velocity.readIndex], velocityBricks.count);
+      runCount(encoder, dilateBricks, scalarBricks.dilate, scalarBricks.count);
+      runCount(encoder, dilateBricks, velocityBricks.dilate, velocityBricks.count);
+      runCount(encoder, dilateOccupancy, occupancy.dilate, fields.occDim ** 3);
+      runCount(encoder, compactBricks, scalarBricks.compact, scalarBricks.count);
+      runCount(encoder, compactBricks, velocityBricks.compact, velocityBricks.count);
+      runCount(encoder, writeIndirect, scalarBricks.indirectGroup, 1, 1);
+      runCount(encoder, writeIndirect, velocityBricks.indirectGroup, 1, 1);
 
-    clearDest(encoder, scalars, scalarSize);
-    runIndirect(encoder, maccormack, fields.maccormack[scalars.readIndex][velocity.readIndex], group1.maccormack, scalarBricks.indirect);
-
-    // Sharpen the ring and wrinkle it at the voxel scale before the emitter
-    // adds into the source and the projection removes the extra divergence.
-    if (confinement > 0 || curl > 0 || buoyancy !== 0) {
-      swap(velocity);
-      if (confinement > 0) {
-        run(encoder, clearVector, velocityHat.clear, velocitySize);
-        runIndirect(encoder, vorticity, fields.vorticity[velocity.readIndex], group1.vorticity, velocityBricks.indirect);
-      }
+      run(encoder, clearVector, scalarHat.clear, scalarSize);
+      runIndirect(encoder, advectScalar, fields.advectScalar[scalars.readIndex][velocity.readIndex], group1.advectScalar, scalarBricks.indirect);
       clearDest(encoder, velocity, velocitySize);
-      runIndirect(encoder, confine, fields.confine[scalars.readIndex][velocity.readIndex], group1.confine, velocityBricks.indirect);
-    }
+      runIndirect(encoder, advectVelocity, fields.advectVelocity[velocity.readIndex], group1.advectVelocity, velocityBricks.indirect);
 
-    // Read the post-advection field and write the other buffer, so a moving
-    // brush can add without the swap putting a stale copy back in front.
-    if (injecting) {
-      run(encoder, clearVector, scalars.items[scalars.readIndex].clear, scalarSize);
-      runIndirect(encoder, emitScalar, fields.emitScalar[scalars.readIndex], group1.emitScalar, scalarBricks.indirect);
-      run(encoder, clearVector, velocity.items[velocity.readIndex].clear, velocitySize);
-      runIndirect(encoder, emitVelocity, fields.emitVelocity[velocity.readIndex], group1.emitVelocity, velocityBricks.indirect);
-    } else {
-      swap(scalars);
-      swap(velocity);
-    }
+      clearDest(encoder, scalars, scalarSize);
+      runIndirect(encoder, maccormack, fields.maccormack[scalars.readIndex][velocity.readIndex], group1.maccormack, scalarBricks.indirect);
 
-    // Outflow after advection, forces, and the emitter, before divergence.
-    clearDest(encoder, velocity, velocitySize);
-    runIndirect(encoder, boundary, fields.boundary[velocity.readIndex], group1.boundary, velocityBricks.indirect);
-    swap(velocity);
-
-    clearDest(encoder, velocity, velocitySize);
-    runIndirect(encoder, divergence, fields.divergence[velocity.readIndex], group1.divergence, velocityBricks.indirect);
-    swap(velocity);
-
-    // One V-cycle. Fine Jacobi runs on active bricks. Residual, restriction,
-    // prolongation, and the coarse grids stay dense so large-scale pressure still
-    // sees the whole plume. The fine pressure keeps last frame's solution;
-    // coarser levels solve a correction from zero.
-    const smoothFine = (steps: number) => {
-      for (let iteration = 0; iteration < steps; iteration++) {
-        copyPressure(encoder, pressure, velocitySize);
-        runIndirect(encoder, jacobiFine, fields.jacobiFine[pressure.readIndex][velocity.readIndex], group1.jacobi, velocityBricks.indirect);
-        swap(pressure);
+      // Sharpen the ring and wrinkle it at the voxel scale before the emitter
+      // adds into the source and the projection removes the extra divergence.
+      if (confinement > 0 || curl > 0 || buoyancy !== 0) {
+        swap(velocity);
+        if (confinement > 0) {
+          run(encoder, clearVector, velocityHat.clear, velocitySize);
+          runIndirect(encoder, vorticity, fields.vorticity[velocity.readIndex], group1.vorticity, velocityBricks.indirect);
+        }
+        clearDest(encoder, velocity, velocitySize);
+        runIndirect(encoder, confine, fields.confine[scalars.readIndex][velocity.readIndex], group1.confine, velocityBricks.indirect);
       }
-    };
-    const smoothLevel = (level: CoarseLevel, steps: number) => {
-      for (let iteration = 0; iteration < steps; iteration++) {
-        run(encoder, jacobiCoarse, level.jacobi[level.pressure.readIndex], level.size, jacobiCoarse1);
-        swap(level.pressure);
-      }
-    };
-    for (let index = 0; index < links.length; index++) {
-      if (index === 0) {
-        smoothFine(SMOOTH_STEPS);
-        run(encoder, residualFine, fields.residualFine[pressure.readIndex][velocity.readIndex], velocitySize, residualFine1);
-        run(encoder, restrict, links[0].restrict[pressure.readIndex], coarse[0].size);
+
+      // Read the post-advection field and write the other buffer, so a moving
+      // brush can add without the swap putting a stale copy back in front.
+      if (injecting) {
+        run(encoder, clearVector, scalars.items[scalars.readIndex].clear, scalarSize);
+        runIndirect(encoder, emitScalar, fields.emitScalar[scalars.readIndex], group1.emitScalar, scalarBricks.indirect);
+        run(encoder, clearVector, velocity.items[velocity.readIndex].clear, velocitySize);
+        runIndirect(encoder, emitVelocity, fields.emitVelocity[velocity.readIndex], group1.emitVelocity, velocityBricks.indirect);
       } else {
-        const level = coarse[index - 1];
-        smoothLevel(level, SMOOTH_STEPS);
-        run(encoder, residualCoarse, level.residual[level.pressure.readIndex], level.size, residualCoarse1);
-        run(encoder, restrict, links[index].restrict[level.pressure.readIndex], coarse[index].size);
+        swap(scalars);
+        swap(velocity);
       }
-      const next = coarse[index];
-      run(encoder, clearVector, next.pressure.items[next.pressure.readIndex].clear, next.size);
+
+      // Outflow after advection, forces, and the emitter, before divergence.
+      clearDest(encoder, velocity, velocitySize);
+      runIndirect(encoder, boundary, fields.boundary[velocity.readIndex], group1.boundary, velocityBricks.indirect);
+      swap(velocity);
+
+      clearDest(encoder, velocity, velocitySize);
+      runIndirect(encoder, divergence, fields.divergence[velocity.readIndex], group1.divergence, velocityBricks.indirect);
+      swap(velocity);
+
+      // One V-cycle. Fine Jacobi runs on active bricks. Residual, restriction,
+      // prolongation, and the coarse grids stay dense so large-scale pressure still
+      // sees the whole plume. The fine pressure keeps last frame's solution;
+      // coarser levels solve a correction from zero.
+      const smoothFine = (steps: number) => {
+        for (let iteration = 0; iteration < steps; iteration++) {
+          copyPressure(encoder, pressure, velocitySize);
+          runIndirect(encoder, jacobiFine, fields.jacobiFine[pressure.readIndex][velocity.readIndex], group1.jacobi, velocityBricks.indirect);
+          swap(pressure);
+        }
+      };
+      const smoothLevel = (level: CoarseLevel, steps: number) => {
+        for (let iteration = 0; iteration < steps; iteration++) {
+          run(encoder, jacobiCoarse, level.jacobi[level.pressure.readIndex], level.size, jacobiCoarse1);
+          swap(level.pressure);
+        }
+      };
+      for (let index = 0; index < links.length; index++) {
+        if (index === 0) {
+          smoothFine(SMOOTH_STEPS);
+          run(encoder, residualFine, fields.residualFine[pressure.readIndex][velocity.readIndex], velocitySize, residualFine1);
+          run(encoder, restrict, links[0].restrict[pressure.readIndex], coarse[0].size);
+        } else {
+          const level = coarse[index - 1];
+          smoothLevel(level, SMOOTH_STEPS);
+          run(encoder, residualCoarse, level.residual[level.pressure.readIndex], level.size, residualCoarse1);
+          run(encoder, restrict, links[index].restrict[level.pressure.readIndex], coarse[index].size);
+        }
+        const next = coarse[index];
+        run(encoder, clearVector, next.pressure.items[next.pressure.readIndex].clear, next.size);
+      }
+      smoothLevel(coarse[coarse.length - 1], COARSE_STEPS);
+      for (let index = links.length - 1; index >= 0; index--) {
+        const finer = index === 0 ? pressure : coarse[index - 1].pressure;
+        const coarser = coarse[index].pressure;
+        const finerSize = index === 0 ? velocitySize : coarse[index - 1].size;
+        run(encoder, prolongate, links[index].prolongate[finer.readIndex][coarser.readIndex], finerSize);
+        swap(finer);
+        if (index === 0) smoothFine(SMOOTH_STEPS);
+        else smoothLevel(coarse[index - 1], SMOOTH_STEPS);
+      }
+
+      clearDest(encoder, velocity, velocitySize);
+      runIndirect(encoder, subtract, fields.subtract[velocity.readIndex][pressure.readIndex], group1.subtract, velocityBricks.indirect);
+      swap(velocity);
+
+      clearDest(encoder, velocity, velocitySize);
+      runIndirect(encoder, boundary, fields.boundary[velocity.readIndex], group1.boundary, velocityBricks.indirect);
+      swap(velocity);
+
+      run(encoder, shadow, fields.shadowGroup[scalars.readIndex], fields.shadowSize);
     }
-    smoothLevel(coarse[coarse.length - 1], COARSE_STEPS);
-    for (let index = links.length - 1; index >= 0; index--) {
-      const finer = index === 0 ? pressure : coarse[index - 1].pressure;
-      const coarser = coarse[index].pressure;
-      const finerSize = index === 0 ? velocitySize : coarse[index - 1].size;
-      run(encoder, prolongate, links[index].prolongate[finer.readIndex][coarser.readIndex], finerSize);
-      swap(finer);
-      if (index === 0) smoothFine(SMOOTH_STEPS);
-      else smoothLevel(coarse[index - 1], SMOOTH_STEPS);
-    }
-
-    clearDest(encoder, velocity, velocitySize);
-    runIndirect(encoder, subtract, fields.subtract[velocity.readIndex][pressure.readIndex], group1.subtract, velocityBricks.indirect);
-    swap(velocity);
-
-    clearDest(encoder, velocity, velocitySize);
-    runIndirect(encoder, boundary, fields.boundary[velocity.readIndex], group1.boundary, velocityBricks.indirect);
-    swap(velocity);
-
-    run(encoder, shadow, fields.shadowGroup[scalars.readIndex], fields.shadowSize);
 
     const draw = encoder.beginComputePass();
     draw.setPipeline(present);
@@ -1217,7 +1227,7 @@ try {
     device.queue.submit([encoder.finish()]);
     target.read = historyWrite;
     historyReady = true;
-    frameIndex += 1;
+    if (!paused) frameIndex += 1;
 
     const now = performance.now();
     sampleMs += now - last;
