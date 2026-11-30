@@ -21,7 +21,7 @@ const DT = 0.5;
 // Cursor velocity is this many times its speed on the view plane. Above 1 throws past the brush.
 const INJECT_GAIN = 2;
 // Peak density added per voxel/time of cursor speed. A still cursor adds nothing.
-const DOSE_PER_SPEED = 0.05;
+const DOSE_PER_SPEED = 0.5;
 const DOSE_CAP = 1.25;
 // One full trip around the hue wheel every half second.
 const HUE_TURNS_PER_SEC = 0.8;
@@ -685,13 +685,44 @@ try {
     emitterValue[3] = radius;
     writeEmitter();
   });
-  // Orbit around the unit cube at the origin. Pitch stays off ±90° so the basis stays defined.
+  // Orbit around the look target. Pitch stays off ±90° so the basis stays defined.
   let yaw = 0.8;
   let pitch = 0.35;
   let distance = 2.4;
+  let targetX = 0;
+  let targetY = 0;
+  let targetZ = 0;
   const pitchLimit = Math.PI / 2 - 0.02;
+  const viewBasis = () => {
+    const cosPitch = Math.cos(pitch);
+    const sinPitch = Math.sin(pitch);
+    const cosYaw = Math.cos(yaw);
+    const sinYaw = Math.sin(yaw);
+    const ox = distance * cosPitch * sinYaw;
+    const oy = distance * sinPitch;
+    const oz = distance * cosPitch * cosYaw;
+    const forwardLength = Math.hypot(ox, oy, oz);
+    const fx = -ox / forwardLength;
+    const fy = -oy / forwardLength;
+    const fz = -oz / forwardLength;
+    let rx = -fz;
+    let ry = 0;
+    let rz = fx;
+    const rightLength = Math.hypot(rx, ry, rz);
+    rx /= rightLength;
+    ry /= rightLength;
+    rz /= rightLength;
+    return {
+      ox, oy, oz,
+      fx, fy, fz,
+      rx, ry, rz,
+      ux: ry * fz - rz * fy,
+      uy: rz * fx - rx * fz,
+      uz: rx * fy - ry * fx,
+    };
+  };
   canvas.style.touchAction = "none";
-  // Screen position of the brush. Middle-drag orbits. Left-hold paints.
+  // Screen position of the brush. Middle-drag orbits. Shift+middle-drag pans. Left-hold paints.
   let cursorU = 0.5;
   let cursorV = 0.5;
   let prevU = 0.5;
@@ -730,8 +761,17 @@ try {
   });
   canvas.addEventListener("pointermove", (event) => {
     if ((event.buttons & 4) !== 0) {
-      yaw -= event.movementX * 0.005;
-      pitch = Math.min(pitchLimit, Math.max(-pitchLimit, pitch + event.movementY * 0.005));
+      if (event.shiftKey) {
+        const basis = viewBasis();
+        const pan = distance * 2 / Math.max(canvas.clientHeight, 1);
+        
+        targetX -= (basis.rx * event.movementX - basis.ux * event.movementY) * pan;
+        targetY -= (basis.ry * event.movementX - basis.uy * event.movementY) * pan;
+        targetZ -= (basis.rz * event.movementX - basis.uz * event.movementY) * pan;
+      } else {
+        yaw -= event.movementX * 0.005;
+        pitch = Math.min(pitchLimit, Math.max(-pitchLimit, pitch + event.movementY * 0.005));
+      }
       return;
     }
     const uv = pointerUv(event);
@@ -781,36 +821,19 @@ try {
   const prevCam = new Float32Array(16);
   let hasPrevCam = false;
   const writeCamera = () => {
-    const cosPitch = Math.cos(pitch);
-    const sinPitch = Math.sin(pitch);
-    const cosYaw = Math.cos(yaw);
-    const sinYaw = Math.sin(yaw);
-    const x = distance * cosPitch * sinYaw;
-    const y = distance * sinPitch;
-    const z = distance * cosPitch * cosYaw;
-    const forwardLength = Math.hypot(x, y, z);
-    const fx = -x / forwardLength;
-    const fy = -y / forwardLength;
-    const fz = -z / forwardLength;
-    let rx = -fz;
-    let ry = 0;
-    let rz = fx;
-    const rightLength = Math.hypot(rx, ry, rz);
-    rx /= rightLength;
-    ry /= rightLength;
-    rz /= rightLength;
-    currCam[0] = x;
-    currCam[1] = y;
-    currCam[2] = z;
-    currCam[4] = rx;
-    currCam[5] = ry;
-    currCam[6] = rz;
-    currCam[8] = ry * fz - rz * fy;
-    currCam[9] = rz * fx - rx * fz;
-    currCam[10] = rx * fy - ry * fx;
-    currCam[12] = fx;
-    currCam[13] = fy;
-    currCam[14] = fz;
+    const basis = viewBasis();
+    currCam[0] = targetX + basis.ox;
+    currCam[1] = targetY + basis.oy;
+    currCam[2] = targetZ + basis.oz;
+    currCam[4] = basis.rx;
+    currCam[5] = basis.ry;
+    currCam[6] = basis.rz;
+    currCam[8] = basis.ux;
+    currCam[9] = basis.uy;
+    currCam[10] = basis.uz;
+    currCam[12] = basis.fx;
+    currCam[13] = basis.fy;
+    currCam[14] = basis.fz;
     if (!hasPrevCam) {
       prevCam.set(currCam);
       hasPrevCam = true;
@@ -832,10 +855,18 @@ try {
     const ux = currCam[8];
     const uy = currCam[9];
     const uz = currCam[10];
+    const fx = currCam[12];
+    const fy = currCam[13];
+    const fz = currCam[14];
+    const cx = currCam[0];
+    const cy = currCam[1];
+    const cz = currCam[2];
+    const scale = -(cx * fx + cy * fy + cz * fz);
+    if (scale <= 0.05) return null;
     return {
-      x: (rx * ndcX + ux * ndcY) * distance,
-      y: (ry * ndcX + uy * ndcY) * distance,
-      z: (rz * ndcX + uz * ndcY) * distance,
+      x: cx + scale * (fx + rx * ndcX + ux * ndcY),
+      y: cy + scale * (fy + ry * ndcX + uy * ndcY),
+      z: cz + scale * (fz + rz * ndcX + uz * ndcY),
     };
   };
   const clipToCube = (point: { x: number; y: number; z: number }) => {
@@ -865,9 +896,18 @@ try {
       writeEmitter();
       return;
     }
-    const curr = clipToCube(cursorOnPlane(cursorU, cursorV));
+    const currPoint = cursorOnPlane(cursorU, cursorV);
+    if (!currPoint) {
+      emitterValue[8] = 0;
+      emitterValue[9] = 0;
+      emitterValue[10] = 0;
+      writeEmitter();
+      return;
+    }
+    const curr = clipToCube(currPoint);
     if (moved) {
-      const prev = clipToCube(cursorOnPlane(prevU, prevV));
+      const prevPoint = cursorOnPlane(prevU, prevV);
+      const prev = clipToCube(prevPoint ?? currPoint);
       // One sim step covers the brush travel, scaled so projection doesn't swallow the stroke.
       const voxelsPerTime = (grid / DT) * INJECT_GAIN;
       emitterValue[8] = (curr.x - prev.x) * voxelsPerTime;
@@ -1169,6 +1209,7 @@ try {
       { binding: 4, resource: linearSampler },
       { binding: 5, resource: { buffer: cameraBuffer } },
       { binding: 6, resource: { buffer: frameBuffer } },
+      { binding: 7, resource: fields.scalars.items[scalars.readIndex].view },
     ]));
     upsample.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
     upsample.end();
