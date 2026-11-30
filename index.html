@@ -13,12 +13,12 @@
         max-width: min(380px, calc(100vw - 16px));
         pointer-events: none;
       }
-      #stats, #mode, #radius-control, #confine-control, #curl-control, #buoyancy-control, #burst-control, #domain-info, #debug {
+      #stats, #profile, #mode, #radius-control, #confine-control, #curl-control, #buoyancy-control, #burst-control, #domain-info, #debug {
         padding: 4px 6px;
         font: 12px/1.3 ui-monospace, monospace;
         background: rgb(0 0 0 / 45%);
       }
-      #stats { white-space: pre; }
+      #stats, #profile { white-space: pre; }
       #radius-control, #confine-control, #curl-control, #buoyancy-control, #burst-control, #domain-info, #debug { pointer-events: auto; }
       #radius-control, #confine-control, #curl-control, #buoyancy-control, #burst-control { display: flex; gap: 8px; align-items: center; }
       #radius, #confine, #curl, #buoyancy, #expansion { width: 130px; accent-color: #fff; }
@@ -38,6 +38,7 @@
     <canvas></canvas>
     <div id="hud">
       <div id="stats"></div>
+      <div id="profile"></div>
       <div id="mode"></div>
       <label id="radius-control">
         radius
@@ -66,7 +67,7 @@
       </div>
       <div id="domain-info">
         <span id="domain-label">virtual 512³ · page 64³ · pool 32768 × 10³ · Δx 0.04m</span>
-        <span class="debug-note">Left-drag paints smoke. Right-click or Space triggers a radial thermal blast. Middle-drag orbits, wheel zooms.</span>
+        <span class="debug-note">Left-drag paints smoke. Right-click or Space triggers a radial thermal blast. Middle-drag orbits, Shift+middle-drag pans, wheel zooms.</span>
       </div>
       <div id="debug">
         <span class="res-name">debug</span>

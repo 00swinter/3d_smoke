@@ -63,7 +63,12 @@ export type SparseDomain = {
 };
 
 let domain: SparseDomain | undefined;
-let recordAprons: ((encoder: GPUCommandEncoder, pool: GPUTexture, kind: ApronKind) => void) | undefined;
+let recordAprons: ((
+  encoder: GPUCommandEncoder,
+  pool: GPUTexture,
+  kind: ApronKind,
+  timestampWrites?: GPUComputePassTimestampWrites,
+) => void) | undefined;
 
 export const sparseDomain = (): SparseDomain => {
   if (!domain) throw new Error("Sparse domain is not allocated.");
@@ -74,9 +79,10 @@ export const dispatchUpdateAprons = (
   encoder: GPUCommandEncoder,
   pool: GPUTexture,
   kind: ApronKind = "scalar",
+  timestampWrites?: GPUComputePassTimestampWrites,
 ) => {
   if (!recordAprons) throw new Error("Apron pass is not ready.");
-  recordAprons(encoder, pool, kind);
+  recordAprons(encoder, pool, kind, timestampWrites);
 };
 
 export const createSparseDomain = async (device: GPUDevice): Promise<SparseDomain> => {
@@ -215,9 +221,14 @@ export const createSparseDomain = async (device: GPUDevice): Promise<SparseDomai
   if (pipelineError) throw new Error(`updateAprons pipeline failed: ${pipelineError.message}`);
 
   const pageTableView = pageTable.createView();
-  const record = (encoder: GPUCommandEncoder, pool: GPUTexture, kind: ApronKind) => {
+  const record = (
+    encoder: GPUCommandEncoder,
+    pool: GPUTexture,
+    kind: ApronKind,
+    timestampWrites?: GPUComputePassTimestampWrites,
+  ) => {
     const pipeline = apronPipelines[kind];
-    const pass = encoder.beginComputePass();
+    const pass = encoder.beginComputePass(timestampWrites ? { timestampWrites } : undefined);
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),

@@ -19,6 +19,11 @@ import {
 } from "./sparse";
 
 const PRESSURE_STEPS = 12;
+// GPU timestamp brackets. "forces" includes emit and the boundary before
+// projection. "present" includes the light bake and the raymarch.
+const GPU_STAGE_NAMES = ["occupancy", "advect", "forces", "pressure", "present"] as const;
+const GPU_STAMP_COUNT = GPU_STAGE_NAMES.length + 1;
+const GPU_STAMP_BYTES = GPU_STAMP_COUNT * 8;
 const DT = 0.5;
 const INJECT_GAIN = 0.48;
 const DOSE_PER_SPEED = 0.32;
@@ -45,6 +50,7 @@ const hsvToRgb = (hue: number, saturation: number, value: number): [number, numb
 
 const canvas = document.querySelector("canvas");
 const stats = document.querySelector("#stats");
+const profileLabel = document.querySelector("#profile");
 const radiusInput = document.querySelector<HTMLInputElement>("#radius");
 const radiusLabel = document.querySelector("#radius-label");
 const confineInput = document.querySelector<HTMLInputElement>("#confine");
@@ -63,7 +69,7 @@ const brickCountLabel = document.querySelector("#brick-count");
 const domainLabel = document.querySelector("#domain-label");
 
 if (
-  !canvas || !stats || !radiusInput || !radiusLabel ||
+  !canvas || !stats || !profileLabel || !radiusInput || !radiusLabel ||
   !confineInput || !confineLabel || !curlInput || !curlLabel ||
   !buoyancyInput || !buoyancyLabel || !burstButton ||
   !expansionInput || !expansionLabel || !modeLabel ||
@@ -96,6 +102,9 @@ try {
   const requiredFeatures: GPUFeatureName[] = ["texture-formats-tier2" as GPUFeatureName];
   if (adapter.features.has("float32-filterable")) {
     requiredFeatures.push("float32-filterable");
+  }
+  if (adapter.features.has("timestamp-query" as GPUFeatureName)) {
+    requiredFeatures.push("timestamp-query" as GPUFeatureName);
   }
 
   const device = await adapter.requestDevice({
@@ -184,13 +193,19 @@ try {
   const sparse = await createSparseDomain(device);
   const pageTableView = sparse.pageTable.createView();
 
+  const beginTimedPass = (
+    encoder: GPUCommandEncoder,
+    timestampWrites?: GPUComputePassTimestampWrites,
+  ) => encoder.beginComputePass(timestampWrites ? { timestampWrites } : undefined);
+
   const dispatchIndirect = (
     encoder: GPUCommandEncoder,
     pipeline: GPUComputePipeline,
     indirectBuffer: GPUBuffer,
     entries: GPUBindGroupEntry[],
+    timestampWrites?: GPUComputePassTimestampWrites,
   ) => {
-    const pass = encoder.beginComputePass();
+    const pass = beginTimedPass(encoder, timestampWrites);
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
@@ -207,8 +222,9 @@ try {
     gy: number,
     gz: number,
     entries: GPUBindGroupEntry[],
+    timestampWrites?: GPUComputePassTimestampWrites,
   ) => {
-    const pass = encoder.beginComputePass();
+    const pass = beginTimedPass(encoder, timestampWrites);
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, device.createBindGroup({
       layout: pipeline.getBindGroupLayout(0),
@@ -275,6 +291,9 @@ try {
   let yaw = 0.8;
   let pitch = 0.35;
   let distance = 2.4;
+  let targetX = 0;
+  let targetY = 0;
+  let targetZ = 0;
   const pitchLimit = Math.PI / 2 - 0.02;
   canvas.style.touchAction = "none";
 
@@ -306,13 +325,16 @@ try {
     const sinPitch = Math.sin(pitch);
     const cosYaw = Math.cos(yaw);
     const sinYaw = Math.sin(yaw);
-    const x = distance * cosPitch * sinYaw;
-    const y = distance * sinPitch;
-    const z = distance * cosPitch * cosYaw;
-    const forwardLength = Math.hypot(x, y, z);
-    const fx = -x / forwardLength;
-    const fy = -y / forwardLength;
-    const fz = -z / forwardLength;
+    const ox = distance * cosPitch * sinYaw;
+    const oy = distance * sinPitch;
+    const oz = distance * cosPitch * cosYaw;
+    const x = targetX + ox;
+    const y = targetY + oy;
+    const z = targetZ + oz;
+    const forwardLength = Math.hypot(ox, oy, oz);
+    const fx = -ox / forwardLength;
+    const fy = -oy / forwardLength;
+    const fz = -oz / forwardLength;
     let rx = -fz;
     let ry = 0;
     let rz = fx;
@@ -347,10 +369,24 @@ try {
     const uy = cameraValue[9];
     const uz = cameraValue[10];
     return {
-      x: (rx * ndcX + ux * ndcY) * distance,
-      y: (ry * ndcX + uy * ndcY) * distance,
-      z: (rz * ndcX + uz * ndcY) * distance,
+      x: targetX + (rx * ndcX + ux * ndcY) * distance,
+      y: targetY + (ry * ndcX + uy * ndcY) * distance,
+      z: targetZ + (rz * ndcX + uz * ndcY) * distance,
     };
+  };
+
+  // Slide the look-at point in the view plane so the scene follows the cursor.
+  const panCamera = (dx: number, dy: number) => {
+    const scale = (distance * 2) / Math.max(canvas.clientHeight, 1);
+    const rx = cameraValue[4];
+    const ry = cameraValue[5];
+    const rz = cameraValue[6];
+    const ux = cameraValue[8];
+    const uy = cameraValue[9];
+    const uz = cameraValue[10];
+    targetX += (-rx * dx + ux * dy) * scale;
+    targetY += (-ry * dx + uy * dy) * scale;
+    targetZ += (-rz * dx + uz * dy) * scale;
   };
 
   const clipToCube = (point: { x: number; y: number; z: number }) => {
@@ -433,8 +469,12 @@ try {
 
   canvas.addEventListener("pointermove", (event) => {
     if ((event.buttons & 4) !== 0) {
-      yaw -= event.movementX * 0.005;
-      pitch = Math.min(pitchLimit, Math.max(-pitchLimit, pitch + event.movementY * 0.005));
+      if (event.shiftKey) {
+        panCamera(event.movementX, event.movementY);
+      } else {
+        yaw -= event.movementX * 0.005;
+        pitch = Math.min(pitchLimit, Math.max(-pitchLimit, pitch + event.movementY * 0.005));
+      }
       return;
     }
     const uv = pointerUv(event);
@@ -558,6 +598,41 @@ try {
     device.queue.writeBuffer(emitterBuffer, 0, emitterValue);
   };
 
+  const gpuTimestamps = device.features.has("timestamp-query" as GPUFeatureName);
+  const gpuQuerySet = gpuTimestamps
+    ? device.createQuerySet({ label: "timestamps", type: "timestamp", count: GPU_STAMP_COUNT })
+    : undefined;
+  const gpuResolveBuffer = gpuTimestamps
+    ? device.createBuffer({
+      label: "timestamp resolve",
+      size: GPU_STAMP_BYTES,
+      usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+    })
+    : undefined;
+  const gpuReadSlots = gpuTimestamps
+    ? Array.from({ length: 3 }, (_, index) => ({
+      buffer: device.createBuffer({
+        label: `timestamp read ${index}`,
+        size: GPU_STAMP_BYTES,
+        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+      }),
+      pending: false,
+    }))
+    : [];
+  const gpuStageAccum = new Float64Array(GPU_STAGE_NAMES.length);
+  let gpuStageSamples = 0;
+  profileLabel.textContent = gpuTimestamps ? "gpu …" : "gpu timestamps unavailable";
+
+  const passTimestamp = (
+    index: number,
+    where: "begin" | "end",
+  ): GPUComputePassTimestampWrites | undefined => {
+    if (!gpuQuerySet) return undefined;
+    return where === "begin"
+      ? { querySet: gpuQuerySet, beginningOfPassWriteIndex: index }
+      : { querySet: gpuQuerySet, endOfPassWriteIndex: index };
+  };
+
   const brickCountReadBuffer = device.createBuffer({
     size: 4,
     usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
@@ -616,7 +691,7 @@ try {
       { binding: 7, resource: { buffer: sparse.indirectArgsBuffer } },
       { binding: 8, resource: sparse.scalarsPool.read.createView() },
       { binding: 9, resource: sparse.velocityPool.read.createView() },
-    ]);
+    ], passTimestamp(0, "begin"));
 
     dispatchFixed(encoder, beginAllocate, 1, 1, 1, [
       { binding: 1, resource: { buffer: sparse.freeBricksBuffer } },
@@ -688,7 +763,7 @@ try {
     // Populate newly allocated bricks' aprons from occupied neighbors before advection.
     dispatchUpdateAprons(encoder, sparse.scalarsPool.read, "scalar");
     dispatchUpdateAprons(encoder, sparse.velocityPool.read, "velocity");
-    dispatchUpdateAprons(encoder, sparse.pressurePool.read, "pressure");
+    dispatchUpdateAprons(encoder, sparse.pressurePool.read, "pressure", passTimestamp(1, "end"));
 
     // 2. Indirect MacCormack scalar advection + semi-Lagrangian velocity advection.
     dispatchIndirect(encoder, advectScalar, sparse.indirectArgsBuffer, [
@@ -724,7 +799,7 @@ try {
       { binding: 7, resource: sparse.velocityPool.write.createView() },
     ]);
     swapPool(sparse.velocityPool);
-    dispatchUpdateAprons(encoder, sparse.velocityPool.read, "velocity");
+    dispatchUpdateAprons(encoder, sparse.velocityPool.read, "velocity", passTimestamp(2, "end"));
 
     // 3. Indirect Forces: 3D vorticity confinement, curl turbulence, and buoyancy.
     if (confinement > 0 || curl > 0 || buoyancy !== 0) {
@@ -779,7 +854,7 @@ try {
       { binding: 3, resource: sparse.velocityPool.write.createView() },
     ]);
     swapPool(sparse.velocityPool);
-    dispatchUpdateAprons(encoder, sparse.velocityPool.read, "velocity");
+    dispatchUpdateAprons(encoder, sparse.velocityPool.read, "velocity", passTimestamp(3, "end"));
 
     // 5. Indirect Divergence (with burst div -= expansionRate), Jacobi Pressure, and Gradient Subtract.
     dispatchIndirect(encoder, divergence, sparse.indirectArgsBuffer, [
@@ -817,7 +892,7 @@ try {
       { binding: 3, resource: sparse.velocityPool.write.createView() },
     ]);
     swapPool(sparse.velocityPool);
-    dispatchUpdateAprons(encoder, sparse.velocityPool.read, "velocity");
+    dispatchUpdateAprons(encoder, sparse.velocityPool.read, "velocity", passTimestamp(4, "end"));
 
     // 6. Sparse Light Volume Cache + Page-Table Volumetric Raymarcher.
     debugValue[0] = wireInput.checked ? 1 : 0;
@@ -857,6 +932,7 @@ try {
         { binding: 7, resource: sparse.pressurePool.read.createView() },
         { binding: 11, resource: sparse.scratchPool.createView() },
       ],
+      passTimestamp(5, "end"),
     );
 
     if (!brickStatsPending && nowStart - lastBrickSampleAt >= 200) {
@@ -864,7 +940,42 @@ try {
       shouldSampleBricks = true;
     }
 
+    const timestampSlot = gpuQuerySet && gpuResolveBuffer
+      ? gpuReadSlots.find((slot) => !slot.pending)
+      : undefined;
+    if (gpuQuerySet && gpuResolveBuffer) {
+      encoder.resolveQuerySet(gpuQuerySet, 0, GPU_STAMP_COUNT, gpuResolveBuffer, 0);
+      if (timestampSlot) {
+        encoder.copyBufferToBuffer(gpuResolveBuffer, 0, timestampSlot.buffer, 0, GPU_STAMP_BYTES);
+        timestampSlot.pending = true;
+      }
+    }
+
     device.queue.submit([encoder.finish()]);
+
+    if (timestampSlot) {
+      const slot = timestampSlot;
+      void slot.buffer.mapAsync(GPUMapMode.READ).then(() => {
+        const stamps: bigint[] = [];
+        try {
+          const view = new BigUint64Array(slot.buffer.getMappedRange());
+          for (let i = 0; i < GPU_STAMP_COUNT; i++) stamps.push(view[i]);
+        } finally {
+          slot.buffer.unmap();
+          slot.pending = false;
+        }
+        const deltas: number[] = [];
+        for (let i = 0; i < GPU_STAGE_NAMES.length; i++) {
+          const delta = stamps[i + 1] - stamps[i];
+          if (delta < 0n) return;
+          deltas.push(Number(delta) / 1e6);
+        }
+        for (let i = 0; i < deltas.length; i++) gpuStageAccum[i] += deltas[i];
+        gpuStageSamples += 1;
+      }).catch(() => {
+        slot.pending = false;
+      });
+    }
 
     if (shouldSampleBricks) {
       brickStatsPending = true;
@@ -892,6 +1003,17 @@ try {
       stats.textContent = `${(1000 / ms).toFixed(0)} fps\n${ms.toFixed(2)} ms`;
       sampleMs = 0;
       sampleFrames = 0;
+      if (gpuTimestamps && gpuStageSamples > 0) {
+        const averages = GPU_STAGE_NAMES.map((_, index) => gpuStageAccum[index] / gpuStageSamples);
+        const total = averages.reduce((sum, stageMs) => sum + stageMs, 0);
+        const lines = [`${"gpu".padEnd(10)}${total.toFixed(2)} ms`];
+        GPU_STAGE_NAMES.forEach((name, index) => {
+          lines.push(`${name.padEnd(10)}${averages[index].toFixed(2)}`);
+        });
+        profileLabel.textContent = lines.join("\n");
+        gpuStageAccum.fill(0);
+        gpuStageSamples = 0;
+      }
     }
 
     requestAnimationFrame(frame);
