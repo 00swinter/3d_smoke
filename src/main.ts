@@ -808,7 +808,7 @@ try {
   });
   canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
-    distance = Math.min(8, Math.max(0.75, distance * Math.exp(event.deltaY * 0.001)));
+    distance = Math.min(8, Math.max(0.25, distance * Math.exp(event.deltaY * 0.001)));
   }, { passive: false });
 
   // Four vec3 uniforms for the current camera, then the same four from last frame.

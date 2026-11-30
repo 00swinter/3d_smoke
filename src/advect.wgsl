@@ -140,8 +140,18 @@ fn advect_velocity(
 @group(0) @binding(9) var mac_scalar_hat: texture_3d<f32>;
 @group(0) @binding(10) var mac_scalar_write: texture_storage_3d<rgba16float, write>;
 
+
+
 // Corrector. Scalars use MacCormack. Velocity was already written by advect_velocity.
-const DISSIPATION = 0.025; // Increase to fade smoke faster (e.g. 0.005 = slow, 0.03 = fast)
+
+// Exponential decay rate for a thick plume (smoothstep fully on by density 0.45).
+const DISSIPATION_CORE = 0.001;
+// Exponential decay rate for a faint wisp (smoothstep fully off below density 0.12).
+const DISSIPATION_MIST = 0.1;
+// Decay multiplier where density fell since last frame. Eases to 1 inside a thick plume.
+const FALLING_BOOST = 1.75;
+// Linear density removed per time unit from faint smoke, so leftover haze hits exact 0.
+const EROSION_RATE = 0.025;
 
 @compute @workgroup_size(8, 8, 4)
 fn maccormack(
@@ -158,13 +168,30 @@ fn maccormack(
   let pos = vec3<f32>(id);
   let size_f = vec3<f32>(size);
   let vel = velocity_at_scalar(mac_velocity, mac_sampler, size_f, pos);
+  let coord = vec3<i32>(id);
   if (departure_outside(pos - DT * vel, size_f)) {
-    textureStore(mac_scalar_write, vec3<i32>(id), vec4<f32>(0.0));
+    textureStore(mac_scalar_write, coord, vec4<f32>(0.0));
     return;
   }
 
   var advected = correct_scalars(mac_scalar_read, mac_scalar_hat, mac_sampler, pos, vel);
-  // Fade density and premultiplied color together so the hue stays put as the smoke thins.
-  advected *= exp(-DISSIPATION * DT);
-  textureStore(mac_scalar_write, vec3<i32>(id), advected);
+  let density = advected.r;
+  // Exact zero lets an empty 8³ brick drop out of the sparse dispatch.
+  if (density <= 1e-5) {
+    textureStore(mac_scalar_write, coord, vec4<f32>(0.0));
+    return;
+  }
+
+  let plume_mask = smoothstep(0.12, 0.45, density);
+  var rate = mix(DISSIPATION_MIST, DISSIPATION_CORE, plume_mask);
+  let prev_density = textureLoad(mac_scalar_read, coord, 0).r;
+  if (density < prev_density) {
+    rate *= mix(FALLING_BOOST, 1.0, plume_mask);
+  }
+
+  var new_density = density * exp(-rate * DT);
+  new_density = max(0.0, new_density - EROSION_RATE * (1.0 - plume_mask) * DT);
+  // Scale premultiplied gba with density so the hue stays put as the smoke thins.
+  advected *= new_density / density;
+  textureStore(mac_scalar_write, coord, advected);
 }
