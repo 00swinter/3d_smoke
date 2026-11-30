@@ -1,4 +1,6 @@
-realtime smokesim build for BEAUTIFULL simulations NOT physical accuracy
+Realtime smoke simulation built for beautiful results, not physical accuracy.
 
-use as little code as possible
-make it very readable for developing only add nessesary comments and generally strucutre the code so its easy to understand without impacting performance of said code!
+- Use as little code as possible.
+- Keep it readable while developing: clear structure, easy to follow.
+- Add only necessary comments.
+- Do not trade away performance for that clarity.
